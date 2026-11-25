@@ -2031,11 +2031,13 @@ describe('split reply delivery (task 3)', () => {
   });
 
   test('split: a wrong marker count falls back to one part with markers removed', async () => {
-    const h = await withCompanion('Bir[[SPLIT]]İki');
+    // Four parts for splitCount=3 is a real over-count; one or two parts are now
+    // valid "at most 3" replies (see the split fix tests below).
+    const h = await withCompanion('Bir[[SPLIT]]İki[[SPLIT]]Üç[[SPLIT]]Dört');
     try {
       const r = await h.post({ message: 'naber', availability: 'müsait', splitCount: 3 });
       assert.equal(r.status, 200);
-      assert.deepEqual(JSON.parse(r.body), { reply: 'Bir İki', parts: ['Bir İki'] });
+      assert.deepEqual(JSON.parse(r.body), { reply: 'Bir İki Üç Dört', parts: ['Bir İki Üç Dört'] });
       assert.doesNotMatch(r.body, /\[\[SPLIT\]\]/);
     } finally { await h.companion.stop(); }
   });
@@ -2047,6 +2049,40 @@ describe('split reply delivery (task 3)', () => {
       assert.equal(r.status, 200);
       assert.deepEqual(JSON.parse(r.body), { reply: 'Solo Extra', parts: ['Solo Extra'] });
       assert.doesNotMatch(h.seen().instructions, /\[\[SPLIT\]\]/);
+    } finally { await h.companion.stop(); }
+  });
+
+  test('split fix: instructions request at most N natural parts and never echo the availability note', () => {
+    const persona = 'Sen, kullanıcının WhatsApp yazışma üslubuyla konuşan samimi bir arkadaşsın.';
+    const s = buildInstructions('test', persona, 3);
+    assert.match(s, /at most 3/i);
+    assert.doesNotMatch(s, /exactly 3/i);
+    assert.match(s, /natural parts/i);
+    assert.match(s, /needs fewer parts, output fewer/i);
+    assert.match(s, /never invent filler/i);
+    assert.match(s, /\[\[SPLIT\]\]/);
+    // The note is context only, never a verbatim echo, reply part, label or preamble.
+    assert.match(s, /availability note is context only/i);
+    assert.match(s, /never output it verbatim/i);
+    assert.match(s, /never send it as a reply part/i);
+    assert.match(s, /never add labels/i);
+    assert.match(s, /preamble/i);
+    assert.match(s, /<availability_note>test<\/availability_note>/);
+  });
+
+  test('split fix: a two-part model answer with splitCount=3 stays two parts and echoes no note', async () => {
+    const two = splitReply('belli değil[[SPLIT]]sen ne zaman istiyosun', 3);
+    assert.deepEqual(two, { reply: 'belli değil sen ne zaman istiyosun', parts: ['belli değil', 'sen ne zaman istiyosun'] });
+    assert.equal(two.parts.length, 2);
+    assert.doesNotMatch(two.reply, /test/);
+    const h = await withCompanion('belli değil[[SPLIT]]sen ne zaman istiyosun');
+    try {
+      const r = await h.post({ message: 'naber', availability: 'test', splitCount: 3, conversationId: 'split-at-most-0000000001' });
+      assert.equal(r.status, 200);
+      const out = JSON.parse(r.body);
+      assert.deepEqual(out.parts, ['belli değil', 'sen ne zaman istiyosun']);
+      assert.equal(out.parts.length, 2);
+      assert.doesNotMatch(r.body, /test/);
     } finally { await h.companion.stop(); }
   });
 
