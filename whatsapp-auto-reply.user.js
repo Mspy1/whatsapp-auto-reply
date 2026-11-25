@@ -158,6 +158,42 @@
     'fresh-row-not-fresh': 'New message skipped: timestamp not fresh.'
   };
 
+  // Cancel reasons are internal codes. The aria-live status shows human text
+  // only; unknown codes fall back to a generic sentence, never to a raw code
+  // (which could carry rendered identity details).
+  var CANCEL_TEXT = {
+    're-enabled': 'Auto-reply was re-enabled; the pending reply was cancelled.',
+    'disabled': 'Auto-reply was disabled; the pending reply was cancelled.',
+    'pairing-secret-changed': 'The pairing secret changed; the pending reply was cancelled.',
+    'split-count-changed': 'The parts setting changed; the pending reply was cancelled.',
+    'availability-changed': 'The availability note changed; the pending reply was cancelled.',
+    'model-changed': 'The model changed; the pending reply was cancelled.',
+    'effort-changed': 'The effort changed; the pending reply was cancelled.',
+    'composition-start': 'You started composing; the reply was cancelled.',
+    'beforeinput': 'Keyboard input cancelled the pending reply.',
+    'navigation-intent': 'Navigation cancelled the pending reply.',
+    'navigation-transition': 'Switching conversations cancelled the pending reply.',
+    'pointer-navigation': 'Navigation cancelled the pending reply.',
+    'click-navigation': 'Navigation cancelled the pending reply.',
+    'history-transition': 'Navigation cancelled the pending reply.',
+    'keyboard-navigation': 'Keyboard navigation cancelled the pending reply.',
+    'identity-failure': 'The conversation could not be verified; the reply was cancelled.',
+    'recipient-or-pane-changed': 'The conversation changed; the reply was cancelled.',
+    'root-changed': 'The conversation view changed; the reply was cancelled.',
+    'header-changed': 'The contact header changed; the reply was cancelled.',
+    'composer-element-changed': 'The composer changed; the reply was cancelled.',
+    'composer-not-verified': 'The composer could not be verified; nothing was sent.',
+    'composer-not-owned': 'The composer is not part of this conversation; nothing was sent.',
+    'composer-changed': 'The composer changed; nothing was sent.',
+    'composer-not-empty': 'The composer was not empty; nothing was sent.',
+    'send-control-changed': 'The Send control changed; nothing was sent.',
+    'no-contact-selected': 'No contact is selected; nothing was sent.',
+    'paused': 'Auto-reply is off; nothing was sent.',
+    'draft-text-changed': 'The draft changed unexpectedly; nothing was sent.',
+    'draft-clearing-failed': 'The draft could not be cleared; check the composer.',
+    'draft-insertion-failed': 'The reply could not be typed into the composer; nothing was sent.'
+  };
+
   // No native prompt() or confirm(): all controls are non-blocking panel UI.
 
   function gmGet(key, fallback) {
@@ -249,6 +285,12 @@
     return value;
   }
   function reasonText(code) { return REASON_TEXT[code] || String(code || ''); }
+  function cancelText(code) {
+    if (!code) return '';
+    if (CANCEL_TEXT[code]) return CANCEL_TEXT[code];
+    if (REASON_TEXT[code]) return REASON_TEXT[code];
+    return 'The pending reply was cancelled; nothing was sent.';
+  }
   function makeBeforeInput(inputType, data) {
     var init = { bubbles: true, cancelable: true, inputType: inputType, data: data };
     var event = null;
@@ -286,6 +328,8 @@
     modelsError: '',
     modelsRequest: null,
     subPanelOpen: false,
+    settingsOpen: false,
+    minimized: false,
     baselineAt: 0,
     baselineIds: [],
     anchor: [],
@@ -1043,7 +1087,7 @@
       queueSize: state.queue.length,
       queueOverflow: state.queueOverflow,
       error: state.lastError ? reasonText(state.lastError) : '',
-      cancelReason: state.lastCancelReason ? reasonText(state.lastCancelReason) : '',
+      cancelReason: cancelText(state.lastCancelReason),
       testStatus: state.testStatus || '',
       pending: !!state.pending
     };
@@ -1290,6 +1334,7 @@
       state.conversationId = '';
       state.paused = true;
       state.lastError = id.reason;
+      state.lastCancelReason = ''; // a failed Enable must not show a stale cancellation
       state.lastBlocked = '';
       render();
       return false;
@@ -1352,9 +1397,13 @@
   var togglePause = toggleEnabled; // legacy alias for the one-key toggle
 
   function setBatchDelay(value) {
-    var seconds = Number(value);
+    // Number('') is 0: an empty field must be rejected instead of silently
+    // turning into immediate sending.
+    var raw = String(value == null ? '' : value).trim();
+    var seconds = raw === '' ? NaN : Number(raw);
     if (!Number.isInteger(seconds) || seconds < 0 || seconds > MAX_BATCH_DELAY) {
       state.lastError = 'batch-delay-out-of-range';
+      syncSettingsFields(); // rejected input snaps back to the last saved value
       render();
       return false;
     }
@@ -1362,14 +1411,17 @@
     discardBatch();
     state.batchDelaySeconds = seconds;
     state.lastError = '';
+    syncSettingsFields();
     render();
     return true;
   }
 
   function setSplitCount(value) {
-    var parts = Number(value);
+    var raw = String(value == null ? '' : value).trim();
+    var parts = raw === '' ? NaN : Number(raw);
     if (!Number.isInteger(parts) || parts < 1 || parts > MAX_SPLIT_COUNT) {
       state.lastError = 'split-count-out-of-range';
+      syncSettingsFields();
       render();
       return false;
     }
@@ -1377,6 +1429,7 @@
     cancelPending('split-count-changed');
     state.splitCount = parts;
     state.lastError = '';
+    syncSettingsFields();
     render();
     return true;
   }
@@ -1399,8 +1452,18 @@
   function readSecret() { return String(gmGet(SECRET_KEY, '') || ''); }
 
   function setSecret(text) {
-    gmSet(SECRET_KEY, String(text == null ? '' : text).trim());
+    var saved = String(text == null ? '' : text).trim();
+    gmSet(SECRET_KEY, saved);
     cancelPending('pairing-secret-changed');
+    if (state.subPanelOpen && saved) {
+      // A newly paired user must not have to close and reopen the disclosure.
+      state.modelsUnavailable = false;
+      state.modelsError = '';
+      fetchModels();
+      syncSubPanelControls();
+      render();
+    }
+    return !!saved;
   }
 
   // -------------------------------------------------------------------------
@@ -1450,15 +1513,25 @@
       var m = catalog.models[i];
       state.modelMeta[m.slug] = m;
     }
-    if (state.model && !state.modelMeta[state.model]) {
-      state.model = '';
-      state.effort = '';
-      state.provider = '';
-      gmSet(MODEL_KEY, '');
-      gmSet(EFFORT_KEY, '');
-      gmSet(PROVIDER_KEY, '');
+    if (state.model) {
+      var meta = state.modelMeta[state.model];
+      // The slug can survive a catalog refresh with a different provider or a
+      // shorter effort list. A stored selection outside the refreshed catalog
+      // would send a value the companion rejects, so reset it to Default.
+      if (!meta || (state.provider && state.provider !== meta.provider)) {
+        state.model = '';
+        state.effort = '';
+        state.provider = '';
+        gmSet(MODEL_KEY, '');
+        gmSet(EFFORT_KEY, '');
+        gmSet(PROVIDER_KEY, '');
+      } else if (state.effort && meta.efforts.indexOf(state.effort) === -1) {
+        state.effort = '';
+        gmSet(EFFORT_KEY, '');
+      }
     }
     syncSubPanelControls();
+    render();
   }
 
   function fetchModels() {
@@ -2300,29 +2373,54 @@
       (els.splitInput && target === els.splitInput)
     ));
   }
+  function isRestoreBadgeTarget(target) {
+    return !!(els.restoreBadge && target &&
+      (target === els.restoreBadge ||
+        (typeof els.restoreBadge.contains === 'function' && els.restoreBadge.contains(target))));
+  }
+  function isActivationKey(key) {
+    return key === 'Enter' || key === ' ' || key === 'Spacebar';
+  }
   function onKey(event) {
-    if (!isTrusted(event) || event.repeat) return; // trusted only, no key repeat
+    if (!isTrusted(event)) return;
     var target = event && event.target;
+    var repeated = !!event.repeat;
+    // Activation keys are consumed BEFORE the global repeat guard: a held key
+    // must not let the native button click toggle a disclosure or badge twice.
+    if (isActivationKey(event.key) &&
+        ((els.disclosureButton && target === els.disclosureButton) ||
+         (els.settingsButton && target === els.settingsButton) ||
+         isRestoreBadgeTarget(target))) {
+      event.preventDefault();
+      if (!repeated) {
+        if (target === els.disclosureButton) toggleSubPanel();
+        else if (target === els.settingsButton) toggleSettingsPanel();
+        else restorePanel();
+      }
+      return;
+    }
+    if (repeated) return; // trusted only, no key repeat for every other control
+    // The restore badge lives outside the panel: its keys are never navigation.
+    if (isRestoreBadgeTarget(target)) return;
     // Typing in a field never toggles or focuses the panel controls.
     if (isPanelFormTarget(target) || isEditableTarget(event) ||
         (target && /^(INPUT|TEXTAREA|SELECT)$/i.test(String(target.tag || target.tagName || '')))) return;
     if (event.key === 'F8') {
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
       toggleEnabled();
     } else if (event.key === 'F9') {
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
       if (els.enableButton && els.enableButton.focus) els.enableButton.focus();
-    } else if ((event.key === 'e' || event.key === 'E') && inPanel(event.target)) {
+    } else if ((event.key === 'e' || event.key === 'E') && inPanel(target)) {
       event.preventDefault();
       enable();
-    } else if ((event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') &&
-               els.disclosureButton && target === els.disclosureButton) {
-      event.preventDefault(); // stops the native click, so the panel toggles once
-      toggleSubPanel();
-    } else if (event.key === 'Escape' && inPanel(event.target)) {
-      if (els.subPanel && els.subPanel.contains && els.subPanel.contains(event.target)) closeSubPanel();
-      if (event.target.blur) event.target.blur();
-    } else if (NAV_KEYS.indexOf(event.key) !== -1 && !inPanel(event.target) && !isEditableTarget(event)) {
+    } else if (event.key === 'Escape' && inPanel(target)) {
+      if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
+      if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
+      if (target.blur) target.blur();
+    } else if (NAV_KEYS.indexOf(event.key) !== -1 && !inPanel(target) && !isEditableTarget(event)) {
       notifyNavigationIntent('keyboard-navigation');
     }
   }
@@ -2333,6 +2431,8 @@
     secret: promptForSecret,
     models: toggleSubPanel,
     closeModels: closeSubPanel,
+    settings: toggleSettingsPanel,
+    minimize: minimizePanel,
     testMessage: sendTestMessage
   };
   function onButtonClick(event, action) {
@@ -2380,6 +2480,32 @@
     label.appendChild(input);
     wrap.appendChild(label);
     addTrustedButton(wrap, saveLabel, function () { saveHandler(input.value); }, 'waar-pill');
+    parent.appendChild(wrap);
+    return { wrap: wrap, input: input };
+  }
+
+  // Number inputs for the settings disclosure. No save button is embedded:
+  // both fields share a single explicit Save settings action.
+  function addNumberField(parent, labelText, min, max, value) {
+    var wrap = document.createElement('div');
+    wrap.setAttribute('data-waar-ui', '');
+    setClass(wrap, 'waar-parts');
+    var label = document.createElement('label');
+    label.setAttribute('data-waar-ui', '');
+    setClass(label, 'waar-label');
+    label.textContent = labelText;
+    var input = document.createElement('input');
+    input.setAttribute('data-waar-ui', '');
+    setClass(input, 'waar-input');
+    input.type = 'number';
+    input.tabIndex = 0;
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('spellcheck', 'false');
+    input.setAttribute('min', String(min));
+    input.setAttribute('max', String(max));
+    input.value = String(value);
+    label.appendChild(input);
+    wrap.appendChild(label);
     parent.appendChild(wrap);
     return { wrap: wrap, input: input };
   }
@@ -2488,6 +2614,60 @@
     else openSubPanel();
   }
 
+  // Settings share one disclosure: the fields always mirror the persisted
+  // values, including after a programmatic change or a rejected Save.
+  function syncSettingsFields() {
+    if (els.batchInput) els.batchInput.value = String(state.batchDelaySeconds);
+    if (els.splitInput) els.splitInput.value = String(state.splitCount);
+  }
+  function saveSettings() {
+    // Read both fields first: syncing inside a setter must not clobber the
+    // other unsaved value before it is validated.
+    var delayValue = els.batchInput ? els.batchInput.value : '';
+    var partsValue = els.splitInput ? els.splitInput.value : '';
+    if (setBatchDelay(delayValue)) setSplitCount(partsValue);
+    syncSettingsFields();
+  }
+  function openSettingsPanel() {
+    if (!els.settingsPanel) return;
+    els.settingsPanel.style.display = 'flex';
+    state.settingsOpen = true;
+    syncSettingsFields();
+    render();
+  }
+  function closeSettingsPanel() {
+    if (!els.settingsPanel) return;
+    els.settingsPanel.style.display = 'none';
+    state.settingsOpen = false;
+    render();
+  }
+  function toggleSettingsPanel() {
+    if (state.settingsOpen) closeSettingsPanel();
+    else openSettingsPanel();
+  }
+
+  // Minimize is visual only. It never touches AI state, batches, generation or
+  // navigation intent; it just collapses the panel into a bottom-right badge.
+  function minimizePanel() {
+    if (state.minimized) return;
+    state.minimized = true;
+    if (els.panel) els.panel.style.display = 'none';
+    if (els.restoreBadge) {
+      els.restoreBadge.style.display = 'flex';
+      if (els.restoreBadge.focus) els.restoreBadge.focus();
+    }
+  }
+  function restorePanel() {
+    if (!state.minimized) return;
+    state.minimized = false;
+    if (els.panel) els.panel.style.display = ''; // original inline position/state
+    if (els.restoreBadge) {
+      els.restoreBadge.style.display = 'none';
+      if (els.restoreBadge.blur) els.restoreBadge.blur();
+    }
+    if (els.minimizeButton && els.minimizeButton.focus) els.minimizeButton.focus();
+  }
+
   function installUI() {
     if (typeof document === 'undefined' || !document.body || !document.createElement) return;
     var style = document.createElement('style');
@@ -2564,6 +2744,15 @@
       '  box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
       '.waar-subpanel select:disabled { color:#8597ad; background:rgba(8,14,22,.6); cursor:not-allowed; }',
       '.waar-subclose { align-self:flex-end; padding:4px 12px; font-size:10px; }',
+      '.waar-settings-panel { display:none; flex-direction:column; gap:8px; padding:10px;',
+      '  border-radius:12px; background:rgba(4,8,14,.55); border:1px solid rgba(255,255,255,.12);',
+      '  box-shadow:inset 0 1px 0 rgba(255,255,255,.05); }',
+      '.waar-settings-panel .waar-pill { align-self:flex-end; padding:5px 12px; font-size:10px; }',
+      '.waar-restore { position:fixed; right:16px; bottom:16px; z-index:2147483647;',
+      '  display:none; padding:11px 16px; border-radius:999px; font-size:11px; font-weight:700;',
+      '  border:1px solid rgba(255,255,255,.32) !important; color:#ffffff !important;',
+      '  background:linear-gradient(135deg, #2f80ff, #5b6dff) !important;',
+      '  box-shadow:0 12px 34px rgba(0,0,0,.5); }',
       '@media (prefers-reduced-motion: reduce) {',
       '  [data-waar-ui], [data-waar-ui] * { transition:none !important; animation:none !important; }',
       '}'
@@ -2624,6 +2813,8 @@
     els.enableButton = addButton(actions, 'Enable for this contact', 'enable',
       'waar-pill waar-pill-primary', 'Focused by F9; press E to enable (F8 toggles)');
     addButton(actions, 'Disable', 'disable', 'waar-pill waar-pill-danger');
+    els.minimizeButton = addButton(actions, 'Minimize', 'minimize', 'waar-pill',
+      'Collapse the panel to a badge; AI state is unchanged');
     panel.appendChild(actions);
 
     var testActions = document.createElement('div');
@@ -2634,42 +2825,33 @@
     panel.appendChild(testActions);
 
     els.secretField = addField(panel, 'Companion pairing secret', 'password', 'Save secret',
-      function (value) { setSecret(value); });
+      function (value) {
+        // Never leave the typed secret in the page after a successful save.
+        if (setSecret(value) && els.secretInput) els.secretInput.value = '';
+      });
     els.secretWrap = els.secretField.wrap;
     els.secretInput = els.secretField.input;
 
-    els.batchField = addField(panel, 'Delay (seconds)', 'number', 'Save settings',
-      function (value) {
-        if (setBatchDelay(value) && els.splitInput) setSplitCount(els.splitInput.value);
-      });
+    // Ayarlar sits next to Model & effort and hides both persisted settings
+    // behind one compact disclosure. Enable/Disable stay the primary controls.
+    els.settingsButton = addButton(panel, 'Ayarlar', 'settings', 'waar-pill waar-disclosure',
+      'Set the batch delay and the number of reply parts');
+    var settingsPanel = document.createElement('div');
+    settingsPanel.setAttribute('data-waar-ui', '');
+    setClass(settingsPanel, 'waar-settings-panel');
+    settingsPanel.style.display = 'none'; // closed by default
+    els.batchField = addNumberField(settingsPanel, 'Delay (seconds)', 0, MAX_BATCH_DELAY,
+      state.batchDelaySeconds);
     els.batchWrap = els.batchField.wrap;
     els.batchInput = els.batchField.input;
-    els.batchInput.setAttribute('min', '0');
-    els.batchInput.setAttribute('max', '300');
-    els.batchInput.value = String(state.batchDelaySeconds);
-
-    // The parts input sits next to Delay and shares its Save settings button.
-    var splitWrap = document.createElement('div');
-    splitWrap.setAttribute('data-waar-ui', '');
-    setClass(splitWrap, 'waar-parts');
-    var splitLabel = document.createElement('label');
-    splitLabel.setAttribute('data-waar-ui', '');
-    setClass(splitLabel, 'waar-label');
-    splitLabel.textContent = 'Parts (1–3)';
-    els.splitInput = document.createElement('input');
-    els.splitInput.setAttribute('data-waar-ui', '');
-    setClass(els.splitInput, 'waar-input');
-    els.splitInput.type = 'number';
-    els.splitInput.tabIndex = 0;
-    els.splitInput.setAttribute('autocomplete', 'off');
-    els.splitInput.setAttribute('spellcheck', 'false');
-    els.splitInput.setAttribute('min', '1');
-    els.splitInput.setAttribute('max', '3');
-    els.splitInput.value = String(state.splitCount);
-    splitLabel.appendChild(els.splitInput);
-    splitWrap.appendChild(splitLabel);
-    panel.appendChild(splitWrap);
-    els.splitWrap = splitWrap;
+    els.splitField = addNumberField(settingsPanel, 'Parts (1–3)', 1, MAX_SPLIT_COUNT,
+      state.splitCount);
+    els.splitWrap = els.splitField.wrap;
+    els.splitInput = els.splitField.input;
+    els.settingsSaveButton = addTrustedButton(settingsPanel, 'Save settings', saveSettings,
+      'waar-pill', 'Save the delay and parts values');
+    els.settingsPanel = settingsPanel;
+    panel.appendChild(settingsPanel);
 
     els.disclosureButton = addButton(panel, 'Model & effort', 'models', 'waar-pill waar-disclosure',
       'Choose an optional companion model and effort');
@@ -2706,6 +2888,12 @@
 
     document.body.appendChild(panel);
     els.panel = panel;
+
+    // The restore badge is a sibling of the panel, not a child: it is keyboard
+    // focusable and excluded from global navigation-key handling in onKey.
+    els.restoreBadge = addTrustedButton(document.body, 'Auto-reply panelini geri aç',
+      restorePanel, 'waar-restore', 'Restore the auto-reply panel');
+    els.restoreBadge.style.display = 'none';
 
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('input', function (event) {
@@ -2778,6 +2966,13 @@
     normalizeCatalog: normalizeCatalog,
     openSubPanel: openSubPanel,
     closeSubPanel: closeSubPanel,
+    toggleSettingsPanel: toggleSettingsPanel,
+    openSettingsPanel: openSettingsPanel,
+    closeSettingsPanel: closeSettingsPanel,
+    saveSettings: saveSettings,
+    minimizePanel: minimizePanel,
+    restorePanel: restorePanel,
+    cancelText: cancelText,
     onModelChange: onModelChange,
     onEffortChange: onEffortChange,
     buildReplyPayload: buildReplyPayload,

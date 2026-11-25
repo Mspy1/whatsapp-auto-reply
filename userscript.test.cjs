@@ -1552,7 +1552,8 @@ test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI 
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   const buttons = panel.querySelectorAll('button');
   assert.deepEqual(buttons.map((b) => b.textContent), [
-    'Enable for this contact', 'Disable', 'Test Mesajı Yolla', 'Save secret', 'Save settings', 'Model & effort', 'Close'
+    'Enable for this contact', 'Disable', 'Minimize', 'Test Mesajı Yolla', 'Save secret',
+    'Ayarlar', 'Save settings', 'Model & effort', 'Close'
   ]);
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
@@ -3322,4 +3323,324 @@ test('split: a transient sidebar problem keeps the live batch but still blocks s
   completeParts(h.requests[0], ['Cevap']);
   finishWait(h);
   assert.equal(h.fixture.sendClicks, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Task 4: settings disclosure, minimize badge and carried UI fixes
+// ---------------------------------------------------------------------------
+
+function panelButton(h, label) {
+  return h.body.querySelectorAll('[role="group"]')[0].querySelectorAll('button')
+    .find((b) => b.textContent === label);
+}
+function badgeButton(h) {
+  return h.body.querySelectorAll('button')
+    .find((b) => b.textContent === 'Auto-reply panelini geri aç');
+}
+function settingsPanelOf(h) {
+  return h.body.querySelectorAll('[role="group"]')[0].children
+    .find((c) => c.getAttribute('class') === 'waar-settings-panel');
+}
+function keyFor(key, target, extra = {}) {
+  return {
+    key, target, repeat: false, isTrusted: true,
+    preventDefault() { this.prevented = true; }, ...extra
+  };
+}
+
+test('settings: Ayarlar disclosure holds Delay and Parts, saves both and re-syncs rejected values (browser DOM)', () => {
+  const h = makeBrowserHarness({
+    gmValues: [['waar.batchDelaySeconds', 45], ['waar.splitCount', 2]]
+  });
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const settingsButton = panelButton(h, 'Ayarlar');
+  const modelButton = panelButton(h, 'Model & effort');
+  assert.ok(settingsButton && modelButton, 'both disclosures exist');
+  const topButtons = panel.children.filter((c) => c.tag === 'button').map((c) => c.textContent);
+  assert.equal(topButtons.indexOf('Model & effort'), topButtons.indexOf('Ayarlar') + 1,
+    'Ayarlar sits next to Model & effort');
+
+  const settingsPanel = settingsPanelOf(h);
+  assert.ok(settingsPanel, 'the disclosure hosts a styled settings panel');
+  assert.equal(settingsPanel.style.display, 'none', 'closed by default');
+  const [delayInput, partsInput] = settingsPanel.querySelectorAll('input');
+  assert.equal(delayInput.value, '45', 'the current persisted delay is shown');
+  assert.equal(partsInput.value, '2', 'the current persisted parts count is shown');
+  const save = settingsPanel.querySelectorAll('button').find((b) => b.textContent === 'Save settings');
+  assert.ok(save, 'one shared Save settings button');
+
+  trustedClick(settingsButton);
+  assert.equal(settingsPanel.style.display, 'flex');
+  assert.equal(h.api.state.settingsOpen, true);
+  trustedClick(settingsButton);
+  assert.equal(settingsPanel.style.display, 'none');
+  trustedClick(settingsButton);
+
+  delayInput.value = '60';
+  partsInput.value = '3';
+  trustedClick(save);
+  assert.equal(h.gmValues.get('waar.batchDelaySeconds'), 60);
+  assert.equal(h.gmValues.get('waar.splitCount'), 3);
+  assert.equal(h.api.state.batchDelaySeconds, 60);
+  assert.equal(h.api.state.splitCount, 3);
+
+  h.api.setBatchDelay(15);
+  h.api.setSplitCount(2);
+  assert.equal(delayInput.value, '15', 'programmatic delay change re-syncs the field');
+  assert.equal(partsInput.value, '2', 'programmatic parts change re-syncs the field');
+
+  delayInput.value = '';
+  partsInput.value = '2';
+  trustedClick(save);
+  assert.equal(h.api.state.batchDelaySeconds, 15, 'an empty delay is not silently saved as 0');
+  assert.equal(delayInput.value, '15', 'the rejected field snaps back');
+  assert.match(h.api.state.lastError, /batch-delay/);
+
+  delayInput.value = '301';
+  trustedClick(save);
+  assert.equal(h.api.state.batchDelaySeconds, 15);
+  assert.equal(delayInput.value, '15');
+
+  delayInput.value = '1.5';
+  trustedClick(save);
+  assert.equal(h.api.state.batchDelaySeconds, 15);
+  assert.equal(delayInput.value, '15', 'fractional seconds are rejected');
+
+  delayInput.value = '15';
+  partsInput.value = '4';
+  trustedClick(save);
+  assert.equal(h.api.state.splitCount, 2);
+  assert.equal(partsInput.value, '2');
+  assert.match(h.api.state.lastError, /split-count/);
+
+  const status = panel.children[0].textContent;
+  assert.doesNotMatch(status, /batch-delay-out-of-range|split-count-out-of-range/);
+  assert.match(status, /Parts must be a whole number between 1 and 3/);
+});
+
+test('settings: Minimize only hides the panel and the badge restores its state (browser DOM)', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers, header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.addRow(`false_${h.jid}_MIN1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.ok(h.api.state.batch, 'a live batch window is open');
+  const batch = h.api.state.batch;
+  const timerIds = timers.ids();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const originalTop = panel.style.top;
+  const badge = badgeButton(h);
+  assert.ok(badge && !panel.contains(badge), 'the badge lives outside the panel');
+  assert.equal(badge.tabIndex, 0, 'the badge is keyboard focusable');
+  assert.equal(badge.style.display, 'none', 'hidden until minimized');
+  const beforeStatus = panel.children[0].textContent;
+  const beforeCancel = h.api.state.lastCancelReason;
+
+  trustedClick(panelButton(h, 'Minimize'));
+  assert.equal(h.api.state.minimized, true);
+  assert.equal(panel.style.display, 'none');
+  assert.equal(badge.style.display, 'flex');
+  assert.equal(h.api.state.paused, false, 'AI stays ON');
+  assert.strictEqual(h.api.state.batch, batch, 'the batch is untouched');
+  assert.deepEqual(timers.ids(), timerIds, 'no timer was cancelled');
+  assert.equal(h.requests.length, 0, 'no generation was started');
+  assert.equal(h.api.state.lastCancelReason, beforeCancel, 'minimizing is not navigation');
+
+  trustedClick(badge);
+  assert.equal(h.api.state.minimized, false);
+  assert.equal(panel.style.display, '');
+  assert.equal(badge.style.display, 'none');
+  assert.strictEqual(h.api.state.batch, batch);
+  assert.deepEqual(timers.ids(), timerIds);
+  assert.equal(panel.style.top, originalTop, 'the previous position is restored');
+  assert.equal(panel.children[0].textContent, beforeStatus, 'panel state is unchanged');
+});
+
+test('settings: held Enter/Space activate disclosures and badge once; F8/F9 ignore chords (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const disclosure = panelButton(h, 'Model & effort');
+  const settingsButton = panelButton(h, 'Ayarlar');
+  const badge = badgeButton(h);
+  const modelPanel = panel.children.find((c) => c.getAttribute('class') === 'waar-subpanel');
+  const settingsPanel = settingsPanelOf(h);
+  const enableButton = panelButton(h, 'Enable for this contact');
+
+  let event = keyFor('Enter', disclosure, { repeat: true });
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true, 'a repeated key still consumes the native click');
+  assert.equal(h.api.state.subPanelOpen, false, 'no extra toggle on repeat');
+  event = keyFor('Enter', disclosure);
+  h.api.deliverKey(event);
+  assert.equal(h.api.state.subPanelOpen, true);
+  assert.equal(modelPanel.style.display, 'flex');
+  event = keyFor(' ', disclosure, { repeat: true });
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true);
+  assert.equal(h.api.state.subPanelOpen, true, 'held Space cannot close the disclosure');
+
+  event = keyFor(' ', settingsButton, { repeat: true });
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true);
+  assert.equal(h.api.state.settingsOpen, false);
+  event = keyFor('Spacebar', settingsButton);
+  h.api.deliverKey(event);
+  assert.equal(h.api.state.settingsOpen, true);
+  assert.equal(settingsPanel.style.display, 'flex');
+  event = keyFor('Enter', settingsButton, { repeat: true });
+  h.api.deliverKey(event);
+  assert.equal(h.api.state.settingsOpen, true, 'held Enter cannot close settings');
+
+  h.api.minimizePanel();
+  const reasonBefore = h.api.state.lastCancelReason;
+  h.api.deliverKey(keyFor('ArrowDown', badge));
+  assert.equal(h.api.state.lastCancelReason, reasonBefore, 'badge keys never trigger navigation intent');
+  assert.equal(h.api.state.minimized, true);
+  event = keyFor(' ', badge, { repeat: true });
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true);
+  assert.equal(h.api.state.minimized, true, 'held Space cannot restore twice');
+  event = keyFor('Enter', badge);
+  h.api.deliverKey(event);
+  assert.equal(h.api.state.minimized, false);
+
+  h.api.deliverKey(keyFor('F8', null, { ctrlKey: true }));
+  h.api.deliverKey(keyFor('F8', null, { altKey: true }));
+  h.api.deliverKey(keyFor('F8', null, { metaKey: true }));
+  h.api.deliverKey(keyFor('F8', null, { shiftKey: true }));
+  assert.equal(h.api.state.paused, true, 'F8 chords are ignored');
+  h.api.deliverKey(keyFor('F8', null));
+  assert.equal(h.api.state.paused, false, 'plain F8 still toggles');
+  enableButton.focused = false;
+  h.api.deliverKey(keyFor('F9', null, { ctrlKey: true }));
+  assert.equal(enableButton.focused, false, 'F9 chord is ignored');
+  h.api.deliverKey(keyFor('F9', null));
+  assert.equal(enableButton.focused, true, 'plain F9 still focuses Enable');
+});
+
+test('settings: a refreshed catalog with a changed provider or effort list clears stale selection (browser DOM)', () => {
+  const h = makeBrowserHarness({ gmValues: [
+    ['waar.model', 'gpt-5'], ['waar.provider', 'openai'], ['waar.effort', 'high']
+  ] });
+  h.api.setSecret('pair-secret-123');
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const [modelSelect, effortSelect] = panel.querySelectorAll('select');
+  h.api.openSubPanel();
+  completeModel(h, MODEL_CATALOG);
+  assert.equal(modelSelect.value, 'gpt-5');
+  assert.equal(effortSelect.value, 'high');
+
+  const changedProvider = {
+    providers: MODEL_CATALOG.providers,
+    models: [{ slug: 'gpt-5', provider: 'local', displayName: 'GPT 5', efforts: ['low', 'medium', 'high'] }]
+  };
+  h.api.applyCatalog(changedProvider);
+  assert.equal(h.api.state.model, '', 'the same slug with a new provider resets to Default');
+  assert.equal(h.api.state.provider, '');
+  assert.equal(h.api.state.effort, '');
+  assert.equal(h.gmValues.get('waar.model'), '');
+  assert.equal(h.gmValues.get('waar.effort'), '');
+  assert.equal(modelSelect.value, '');
+  assert.match(panel.children[0].textContent, /Model: companion default/);
+
+  h.api.applyCatalog(MODEL_CATALOG);
+  modelSelect.value = 'gpt-5';
+  modelSelect.dispatchEvent(new FakeEvent('change'));
+  effortSelect.value = 'high';
+  effortSelect.dispatchEvent(new FakeEvent('change'));
+  const shorter = {
+    providers: MODEL_CATALOG.providers,
+    models: [{ slug: 'gpt-5', provider: 'openai', displayName: 'GPT 5', efforts: ['low'] }]
+  };
+  h.api.applyCatalog(shorter);
+  assert.equal(h.api.state.model, 'gpt-5', 'the model itself is still valid');
+  assert.equal(h.api.state.provider, 'openai');
+  assert.equal(h.api.state.effort, '', 'a stale effort resets to Default');
+  assert.equal(h.gmValues.get('waar.effort'), '');
+  assert.deepEqual(effortSelect.children.map((o) => o.value), ['', 'low']);
+  assert.match(panel.children[0].textContent, /Model: gpt-5 @openai \/ Default/);
+});
+
+test('settings: Save secret refreshes an open model disclosure and clears the password field (browser DOM)', () => {
+  const h = makeBrowserHarness(); // unpaired
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const [modelSelect] = panel.querySelectorAll('select');
+  const secretInput = panel.querySelectorAll('input')[0];
+
+  trustedClick(panelButton(h, 'Model & effort'));
+  assert.equal(h.api.state.modelsUnavailable, true);
+  assert.equal(modelSelect.disabled, true);
+  assert.equal(h.modelRequests.length, 0, 'no catalog request without a secret');
+
+  secretInput.value = 'pair-secret-123';
+  trustedClick(panelButton(h, 'Save secret'));
+  assert.equal(h.gmValues.get('waar.pairingSecret'), 'pair-secret-123', 'the secret is persisted');
+  assert.equal(secretInput.value, '', 'the page never keeps the typed secret');
+  assert.equal(h.api.state.modelsUnavailable, false, 'no close/reopen needed');
+  assert.equal(h.modelRequests.length, 1, 'a fresh catalog request was issued');
+  assert.equal(h.modelRequests[0].details.headers.Authorization, 'Bearer pair-secret-123');
+
+  completeModel(h, MODEL_CATALOG);
+  assert.equal(modelSelect.disabled, false);
+  assert.deepEqual(modelSelect.children.map((o) => o.textContent), [
+    'Default', 'GPT 5 — gpt-5', 'GPT 5 Mini — gpt-5-mini', 'Local — local-no-effort'
+  ]);
+  assert.match(panel.children[0].textContent, /Model: companion default/);
+  assert.doesNotMatch(panel.children[0].textContent, /Model list unavailable/);
+});
+
+test('settings: cancel codes never appear in the status and a failed Enable clears stale ones (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const status = () => panel.children[0].textContent;
+  h.api.setSecret('pair-secret-123');
+  h.api.enable();
+  h.api.disable();
+  assert.match(status(), /Auto-reply was disabled; the pending reply was cancelled/);
+  assert.doesNotMatch(status(), /Cancelled: disabled/);
+
+  h.api.setSecret('pair-secret-456');
+  assert.match(status(), /pairing secret changed/i);
+  assert.doesNotMatch(status(), /pairing-secret-changed/);
+
+  h.api.state.lastCancelReason = 'an-unmapped-reason';
+  h.api.render();
+  assert.match(status(), /The pending reply was cancelled; nothing was sent\./);
+  assert.doesNotMatch(status(), /an-unmapped-reason/);
+
+  h.api.state.lastCancelReason = 'disabled';
+  h.api.render();
+  assert.match(status(), /Auto-reply was disabled/);
+  h.main.parentElement.removeChild(h.main); // the live pane is gone: Enable fails closed
+  assert.equal(h.api.enable(), false);
+  assert.equal(h.api.state.lastCancelReason, '', 'a failed Enable clears the stale cancellation');
+  assert.doesNotMatch(status(), /Cancelled:/);
+});
+
+test('settings: final panel and payload expose no raw JID, opaque ID or personality data (browser DOM)', () => {
+  const h = makeBrowserHarness({
+    header: 'Ali Veli',
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.addRow(`false_${h.jid}_FINAL1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  const payload = payloadOf(h);
+  const pageText = allText(h.body);
+  assert.doesNotMatch(pageText, /@c\.us|conversationId|waar\.conversationIds|personality\.cfg|waar-test-/);
+  for (const key of ['jid', 'name', 'phone', 'selectedKey', 'identity', 'personality']) {
+    assert.equal(Object.hasOwn(payload, key), false);
+  }
+  assert.match(payload.conversationId, UUID_RE, 'only the opaque UUID crosses loopback');
+  assert.equal(panelButton(h, 'Minimize').tabIndex, 0);
+  assert.equal(badgeButton(h).tabIndex, 0);
 });
