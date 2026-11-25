@@ -2412,3 +2412,251 @@ describe('companion hardening (task 5)', () => {
     assert.deepEqual(writes, []);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Task 8: self-test isolation and residual privacy fixes
+// ---------------------------------------------------------------------------
+describe('task 8: self-test isolation and residual privacy', () => {
+  const T8_SECRET = 'T'.repeat(43);
+  const T8_BATCH_CID = 'batch-selftest-00000000001';
+
+  test('the /reply whitelist accepts only the literal testOnly: true', () => {
+    const base = { message: 'hi', availability: 'free' };
+    const ok = validateReplyBody({ ...base, testOnly: true });
+    assert.equal(ok.ok, true);
+    assert.deepEqual(ok.value, { ...base, testOnly: true });
+    for (const bad of [false, 'true', 1, 0, null, {}, []]) {
+      assert.equal(validateReplyBody({ ...base, testOnly: bad }).ok, false, JSON.stringify(bad));
+    }
+    assert.equal(validateReplyBody({ ...base, testOnly: true, bogus: 1 }).ok, false);
+    assert.equal(validateReplyBody({ ...base, testOnly: true, phone: '+123' }).ok, false);
+    assert.equal(validateReplyBody({ ...base, testOnly: true, name: 'Alice' }).ok, false);
+    assert.equal(validateReplyBody({ ...base, testOnly: true, sender: 'jid@c.us' }).ok, false);
+  });
+
+  test('a testOnly reply is generated normally but never persisted to history', async () => {
+    const storage = connectedStorage();
+    const seen = [];
+    let call = 0;
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: T8_SECRET,
+      storage,
+      provider: fakeProvider({
+        async streamResponse(_token, opts) { seen.push(opts); call += 1; return `reply-${call}`; },
+      }),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const post = (extra = {}) => raw(p, {
+        headers: authHeader(T8_SECRET),
+        body: JSON.stringify({ message: 'real one', availability: 'free', conversationId: TEST_CID, ...extra }),
+      });
+
+      assert.equal((await post()).status, 200);
+      const before = await storage.get(historyFileName(TEST_CID));
+      assert.deepEqual(before.turns, [
+        { role: 'user', content: 'real one' },
+        { role: 'assistant', content: 'reply-1' },
+      ]);
+
+      const testReply = await post({ message: 'Merhaba nasılsınız?', testOnly: true });
+      assert.equal(testReply.status, 200);
+      assert.equal(JSON.parse(testReply.body).reply, 'reply-2');
+      assert.deepEqual(seen[1].history, before.turns, 'the self-test still reads normal context');
+      assert.deepEqual(await storage.get(historyFileName(TEST_CID)), before, 'no file write for the self-test');
+
+      await post({ message: 'real two' });
+      assert.deepEqual(seen[2].history, before.turns, 'the synthetic turn never pollutes the live session');
+      assert.deepEqual((await storage.get(historyFileName(TEST_CID))).turns, [
+        ...before.turns,
+        { role: 'user', content: 'real two' },
+        { role: 'assistant', content: 'reply-3' },
+      ]);
+    } finally { await companion.stop(); }
+  });
+
+  test('a batched testOnly reply also leaves history untouched', async () => {
+    const storage = connectedStorage();
+    const companion = createCompanion({
+      port: 0, pairingSecret: T8_SECRET, storage, provider: fakeProvider(), log: () => {},
+    });
+    try {
+      await companion.start();
+      const r = await raw(companion.address().port, {
+        headers: authHeader(T8_SECRET),
+        body: JSON.stringify({
+          messages: ['bir', 'iki'], availability: 'free', conversationId: T8_BATCH_CID, testOnly: true,
+        }),
+      });
+      assert.equal(r.status, 200);
+      assert.equal(await storage.get(historyFileName(T8_BATCH_CID)), null);
+    } finally { await companion.stop(); }
+  });
+
+  test('failed atomic writes remove the plaintext temp file', async () => {
+    async function attempt({ failWrite, failRename }) {
+      const written = new Map();
+      const unlinked = [];
+      const fsImpl = {
+        async mkdir() {},
+        async chmod() {},
+        async readFile(p) {
+          if (written.has(p)) return written.get(p);
+          const e = new Error('missing'); e.code = 'ENOENT'; throw e;
+        },
+        async writeFile(p, data) {
+          written.set(p, String(data));
+          if (failWrite) throw new Error('write failed');
+        },
+        async rename(from, to) {
+          if (failRename) throw new Error('rename failed');
+          written.set(to, written.get(from)); written.delete(from);
+        },
+        async unlink(p) { unlinked.push(p); written.delete(p); },
+      };
+      const storage = createFileStorage('/cfg', fsImpl);
+      await assert.rejects(
+        () => storage.set('connection.json', { accessToken: 'plaintext-secret' }),
+        failWrite ? /write failed/ : /rename failed/,
+      );
+      assert.equal(unlinked.length, 1, 'exactly one temp cleanup');
+      assert.match(unlinked[0], /connection\.json\.[0-9a-f-]+\.tmp$/, 'the temp file itself is unlinked');
+      assert.equal(written.size, 0, 'no plaintext credential file is left behind');
+    }
+    await attempt({ failWrite: true, failRename: false });
+    await attempt({ failWrite: false, failRename: true });
+  });
+
+  test('model persistence re-reads a concurrently rotated connection', async () => {
+    const storage = connectedStorage();
+    const before = await storage.get('connection.json');
+    const rotatedAt = before.expiresAt + 3_600_000;
+    const provider = fakeProvider({
+      async listModels() {
+        // A refresh completed while model discovery was in flight.
+        await storage.set('connection.json', {
+          ...before,
+          refreshToken: 'rt-rotated',
+          accessToken: 'at-rotated',
+          expiresAt: rotatedAt,
+          savedAt: 'newer-snapshot',
+        });
+        return [{ slug: 'new-model', displayName: 'New Model' }];
+      },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: T8_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const r = await raw(companion.address().port, {
+        headers: authHeader(T8_SECRET),
+        body: JSON.stringify({ message: 'hi', availability: 'free', model: 'new-model', conversationId: TEST_CID }),
+      });
+      assert.equal(r.status, 200);
+      const after = await storage.get('connection.json');
+      assert.equal(after.refreshToken, 'rt-rotated', 'the rotated refresh token is preserved');
+      assert.equal(after.accessToken, 'at-rotated');
+      assert.equal(after.expiresAt, rotatedAt);
+      assert.equal(after.savedAt, 'newer-snapshot');
+      assert.equal(after.status, 'connected');
+      assert.equal(after.model, 'new-model', 'the chosen model is still saved');
+    } finally { await companion.stop(); }
+  });
+
+  test('a rediscovered model also preserves a rotated grant', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    delete conn.model;
+    await storage.set('connection.json', conn);
+    const rotatedAt = conn.expiresAt + 3_600_000;
+    const provider = fakeProvider({
+      async listModels() {
+        await storage.set('connection.json', {
+          ...conn, refreshToken: 'rt-rotated-2', accessToken: 'at-rotated-2', expiresAt: rotatedAt,
+        });
+        return [{ slug: 'discovered', displayName: 'Discovered' }];
+      },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: T8_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const r = await raw(companion.address().port, {
+        headers: authHeader(T8_SECRET),
+        body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.equal(r.status, 200);
+      const after = await storage.get('connection.json');
+      assert.equal(after.refreshToken, 'rt-rotated-2');
+      assert.equal(after.accessToken, 'at-rotated-2');
+      assert.equal(after.expiresAt, rotatedAt);
+      assert.equal(after.model, 'discovered');
+    } finally { await companion.stop(); }
+  });
+
+  test('a grant quarantined during model discovery is not reused', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    delete conn.model; // any model in the final record would prove a stale write
+    await storage.set('connection.json', conn);
+    let streams = 0;
+    const provider = fakeProvider({
+      async listModels() {
+        await storage.set('connection.json', { ...conn, status: 'requires_reauth' });
+        return [{ slug: 'new-model', displayName: 'New Model' }];
+      },
+      async streamResponse() { streams += 1; return 'MUST-NOT-HAPPEN'; },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: T8_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const r = await raw(companion.address().port, {
+        headers: authHeader(T8_SECRET),
+        body: JSON.stringify({ message: 'hi', availability: 'free', model: 'new-model' }),
+      });
+      assert.equal(r.status, 503);
+      assert.equal(JSON.parse(r.body).error, 'The companion is not connected. Sign in first.');
+      assert.equal(streams, 0);
+      assert.equal((await storage.get('connection.json')).model, undefined, 'no stale model write');
+    } finally { await companion.stop(); }
+  });
+
+  test('signOut revokes quarantined grants and deletes every provider credential file', async () => {
+    const second = 'other';
+    const providers = {
+      ...DEFAULT_PROVIDERS,
+      [second]: Object.freeze({ ...DEFAULT_PROVIDERS.chatgpt, id: second, label: 'Other' }),
+    };
+    const storage = connectedStorage();
+    await storage.set('connection.json', {
+      ...(await storage.get('connection.json')), status: 'requires_reauth', refreshToken: 'rt-quarantined',
+    });
+    await storage.set(`connection_${second}.json`, {
+      ...(await storage.get('connection.json')), refreshToken: 'rt-other',
+    });
+    const revoked = [];
+    const clientFor = (id) => fakeProvider({
+      async revoke({ refreshToken }) { revoked.push([id, refreshToken]); return true; },
+    });
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: T8_SECRET,
+      storage,
+      providers,
+      providerClients: { chatgpt: clientFor('chatgpt'), [second]: clientFor(second) },
+      log: () => {},
+    });
+    assert.deepEqual(await companion.signOut(), { remoteRevoked: true, hadRemoteSession: true });
+    assert.deepEqual(revoked.slice().sort(), [['chatgpt', 'rt-quarantined'], ['other', 'rt-other']].sort());
+    assert.equal(await storage.get('connection.json'), null);
+    assert.equal(await storage.get(`connection_${second}.json`), null);
+    assert.equal(await storage.get('registration.json'), null);
+  });
+});

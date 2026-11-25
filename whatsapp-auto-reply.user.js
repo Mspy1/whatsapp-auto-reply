@@ -1721,7 +1721,9 @@
 
   // Only non-default selections are sent, and never when the catalog failed.
   // An array becomes `messages` (a batch); a string stays the legacy `message`.
-  function buildReplyPayload(message, conversationId) {
+  // `testOnly` is sent ONLY for the synthetic self-test row so the companion
+  // skips local history persistence; real messages never carry the marker.
+  function buildReplyPayload(message, conversationId, testOnly) {
     var payload = { availability: state.availability };
     if (Array.isArray(message)) payload.messages = message.slice(0, MAX_QUEUE);
     else payload.message = message;
@@ -1737,6 +1739,7 @@
     // No name, phone number, JID or internal key ever enters the payload.
     var cid = typeof conversationId === 'string' ? conversationId : state.conversationId;
     if (cid && validConversationId(cid)) payload.conversationId = cid;
+    if (testOnly === true) payload.testOnly = true;
     return payload;
   }
 
@@ -2273,20 +2276,26 @@
     if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
     var item = state.queue.shift();
     if (item && !Array.isArray(item) && Array.isArray(item.texts)) {
-      startGeneration(item.texts, item.conversationId);
+      startGeneration(item.texts, item.conversationId, item.testOnly === true);
+    } else if (item && !Array.isArray(item) && item.testOnly === true) {
+      startGeneration(item.text, item.conversationId, true);
     } else {
       startGeneration(item);
     }
   }
 
-  function enqueue(message) {
+  function enqueue(message, testOnly) {
     if (state.queue.length >= MAX_QUEUE) {
       state.queueOverflow = true;
       state.lastError = 'reply-queue-full';
       render();
       return;
     }
-    state.queue.push(message);
+    // Wrap only synthetic self-test items so the marker survives queueing and
+    // any later re-queue after a transport failure. Real items stay untouched.
+    state.queue.push(testOnly === true
+      ? { text: message, testOnly: true }
+      : message);
     pumpQueue();
   }
 
@@ -2297,7 +2306,7 @@
     var value = typeof text === 'string' ? text.trim() : '';
     if (!value) return false;
     if (direct || state.batchDelaySeconds <= 0) {
-      enqueue(value);
+      enqueue(value, direct === true);
       return true;
     }
     var cid = typeof conversationId === 'string' && validConversationId(conversationId)
@@ -2336,9 +2345,9 @@
     return true;
   }
 
-  function startGeneration(message, conversationId) {
+  function startGeneration(message, conversationId, testOnly) {
     var token = ++state.epoch;
-    var payload = buildReplyPayload(message, conversationId);
+    var payload = buildReplyPayload(message, conversationId, testOnly);
     var request;
     try {
       request = GM_xmlhttpRequest({
@@ -2360,8 +2369,11 @@
     } catch (e) {
       state.lastError = 'companion-unavailable';
       // The item was already dequeued by pumpQueue: put it back, but do not
-      // retry in a tight loop. The next scan (or flush) pumps it safely.
-      state.queue.unshift(message);
+      // retry in a tight loop. Keep the self-test marker on re-queue so a
+      // retried synthetic message can never be persisted as a real turn.
+      state.queue.unshift(testOnly === true
+        ? { text: message, conversationId: conversationId, testOnly: true }
+        : message);
       state.epoch += 1; // this generation never started
       render();
       return;

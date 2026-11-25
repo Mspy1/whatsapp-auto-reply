@@ -571,6 +571,8 @@ export function buildInferenceBody({ message, messages, availability, instructio
 // happens against the registry + catalog in the HTTP layer.
 const REPLY_KEYS = new Set([
   'message', 'availability', 'messages', 'splitCount', 'provider', 'model', 'effort', 'conversationId',
+  // Self-test only. Explicit boolean true; never derived from recipient data.
+  'testOnly',
 ]);
 
 export function validateReplyBody(value, limits = LIMITS) {
@@ -632,6 +634,12 @@ export function validateReplyBody(value, limits = LIMITS) {
   if (Object.hasOwn(value, 'conversationId')) {
     if (!isValidConversationId(value.conversationId)) return { ok: false, code: 'invalid_conversation_id' };
     out.conversationId = value.conversationId;
+  }
+  if (Object.hasOwn(value, 'testOnly')) {
+    // Only the literal boolean true marks a self-test. Any other value is
+    // rejected so a malformed client cannot silently opt out of history.
+    if (value.testOnly !== true) return { ok: false };
+    out.testOnly = true;
   }
   return { ok: true, value: out };
 }
@@ -1069,10 +1077,21 @@ export function createFileStorage(dir, fsImpl = fsp) {
     // Unique temp file per write: concurrent rotations of the same credential
     // file must never clobber one another's temporary content.
     const tmp = `${dest}.${randomUUID()}.tmp`;
-    await fsImpl.writeFile(tmp, JSON.stringify(value), { mode: 0o600 });
-    try { await fsImpl.chmod(tmp, 0o600); } catch { /* best effort on all platforms */ }
-    await fsImpl.rename(tmp, dest);
-    try { await fsImpl.chmod(dest, 0o600); } catch { /* best effort on all platforms */ }
+    let committed = false;
+    try {
+      await fsImpl.writeFile(tmp, JSON.stringify(value), { mode: 0o600 });
+      try { await fsImpl.chmod(tmp, 0o600); } catch { /* best effort on all platforms */ }
+      await fsImpl.rename(tmp, dest);
+      committed = true;
+      try { await fsImpl.chmod(dest, 0o600); } catch { /* best effort on all platforms */ }
+    } finally {
+      // A failed write/rename would otherwise leave the plaintext credentials
+      // in a stray temp file. Cleanup is best-effort and never masks the
+      // original error; after a successful rename there is no temp to remove.
+      if (!committed) {
+        try { await fsImpl.unlink(tmp); } catch { /* already gone or unavailable */ }
+      }
+    }
   }
 
   async function remove(name) {
@@ -1403,6 +1422,18 @@ export function createCompanion(options = {}) {
     finally { if (refreshPromises.get(providerId) === pending) refreshPromises.delete(providerId); }
   }
 
+  /**
+   * Persist the chosen model without resurrecting a stale connection snapshot.
+   * Model discovery is async; a concurrent refresh (or quarantine) may replace
+   * the record after getAccessToken() returned. Re-read immediately before the
+   * write and keep the newer record's token, expiry, status and metadata.
+   */
+  async function persistChosenModel(providerId, chosen) {
+    const current = await readConnectionRaw(providerId);
+    if (!current || current.status !== 'connected') throw new CompanionError('not_connected');
+    await storage.set(connectionFileFor(providerId), { ...current, model: chosen });
+  }
+
   async function infer({ message, messages, availability, splitCount, provider: providerId, model, effort, conversationId }, signal) {
     const selectedProvider = providerId ?? defaultProviderId;
     if (!providers[selectedProvider]) throw new CompanionError('invalid_model_selection');
@@ -1420,7 +1451,7 @@ export function createCompanion(options = {}) {
       }
       if (!models.some((m) => m.slug === model)) throw new CompanionError('invalid_model_selection');
       chosen = model;
-      await storage.set(connectionFileFor(selectedProvider), { ...conn, model: chosen });
+      await persistChosenModel(selectedProvider, chosen);
     } else if (conn.model) {
       // Legacy path: an old two-key body keeps using the stored model and makes
       // no extra catalog request.
@@ -1436,7 +1467,7 @@ export function createCompanion(options = {}) {
       }
       chosen = models[0]?.slug;
       if (typeof chosen !== 'string' || !chosen) throw new CompanionError('not_connected');
-      await storage.set(connectionFileFor(selectedProvider), { ...conn, model: chosen });
+      await persistChosenModel(selectedProvider, chosen);
     }
 
     // Effort is validated against the model's dynamic effort list. The catalog
@@ -1627,12 +1658,15 @@ export function createCompanion(options = {}) {
       if (!isDisconnected()) {
         const { conversationId, message, messages } = validated.value;
         // Persist ONLY after a successful, non-empty reply for a valid opaque
-        // id. Never on failure/abort/invalid reply. Batched texts become one
-        // user turn each, in arrival order, followed by one assistant turn;
-        // the whole updated history is written once. Both the live array and
-        // the file are bounded. Local memory is best-effort and contains no
-        // recipient metadata; failures never block the reply or get logged.
-        if (isValidConversationId(conversationId)) {
+        // id, and NEVER for an explicit self-test: a synthetic row shares the
+        // real conversation's opaque id and must not become a remembered turn.
+        // The self-test still uses the normal verified send path; only local
+        // history persistence is skipped. Batched texts become one user turn
+        // each, in arrival order, followed by one assistant turn; the whole
+        // updated history is written once. Both the live array and the file
+        // are bounded. Local memory is best-effort and contains no recipient
+        // metadata; failures never block the reply or get logged.
+        if (isValidConversationId(conversationId) && validated.value.testOnly !== true) {
           try {
             const session = await getOrCreateSession(conversationId, configDir, fsImpl);
             const history = await sessionHistory(session, conversationId, storage);
@@ -1816,22 +1850,31 @@ export function createCompanion(options = {}) {
   }
 
   async function signOut() {
-    const conn = await readConnectionRaw();
-    const hasRemote = conn?.status === 'connected' &&
-      typeof conn.refreshToken === 'string' && !!conn.refreshToken &&
-      typeof conn.clientId === 'string' && !!conn.clientId;
-    let remoteRevoked = false;
-    if (hasRemote) {
-      try {
-        remoteRevoked = await clientFor(defaultProviderId).revoke({ refreshToken: conn.refreshToken, clientId: conn.clientId });
-      } catch {
-        // Local removal always proceeds; the CLI reports what was confirmed.
-        remoteRevoked = false;
+    let hadRemoteSession = false;
+    let remoteRevoked = true;
+    // Every registered provider gets its own credential file. A quarantined
+    // grant still holds a live refresh token at the provider, so it must be
+    // revoked just like a connected one instead of being silently orphaned.
+    for (const id of providerIds) {
+      const conn = await readConnectionRaw(id);
+      const revocable = (conn?.status === 'connected' || conn?.status === 'requires_reauth') &&
+        typeof conn.refreshToken === 'string' && !!conn.refreshToken &&
+        typeof conn.clientId === 'string' && !!conn.clientId;
+      if (revocable) {
+        hadRemoteSession = true;
+        try {
+          if (await clientFor(id).revoke({ refreshToken: conn.refreshToken, clientId: conn.clientId }) !== true) {
+            remoteRevoked = false;
+          }
+        } catch {
+          // Local removal always proceeds; the CLI reports what was confirmed.
+          remoteRevoked = false;
+        }
       }
+      await storage.delete(connectionFileFor(id));
     }
-    await storage.delete(CONNECTION_FILE);
     await storage.delete(REGISTRATION_FILE);
-    return { remoteRevoked, hadRemoteSession: !!hasRemote };
+    return { remoteRevoked: hadRemoteSession && remoteRevoked, hadRemoteSession };
   }
 
   return {

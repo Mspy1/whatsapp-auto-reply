@@ -2483,6 +2483,7 @@ test('exact /reply whitelist is kept with model, effort, provider and conversati
   for (const key of ['jid', 'name', 'phone', 'phoneNumber', 'recipient', 'selectedKey', 'selectedJid', 'conversationIds']) {
     assert.equal(Object.hasOwn(payload, key), false, `${key} must never be sent`);
   }
+  assert.equal(Object.hasOwn(payload, 'testOnly'), false, 'real messages never carry the self-test marker');
 });
 
 test('the opaque ID and the identity map are never rendered in page text (browser DOM)', () => {
@@ -2632,7 +2633,8 @@ test('self-test payload carries no raw name, phone number or JID (browser DOM)',
   assert.equal(h.api.enable(), true);
   trustedClick(testButton(h));
   const payload = payloadOf(h);
-  assert.deepEqual(Object.keys(payload).sort(), ['availability', 'conversationId', 'message']);
+  assert.deepEqual(Object.keys(payload).sort(), ['availability', 'conversationId', 'message', 'testOnly']);
+  assert.equal(payload.testOnly, true, 'only a self-test row carries the persistence-skip marker');
   const json = JSON.stringify(payload);
   assert.equal(payload.message, 'Merhaba nasılsınız?');
   for (const secret of ['Waffle', h.jid, '14155550100', 'c.us', 'selectedName', 'testRowId']) {
@@ -2726,7 +2728,8 @@ test('batch: the self-test button bypasses batching and sends a single message i
   trustedClick(testButton(h));
   assert.equal(h.requests.length, 1, 'self-test posts without waiting for the window');
   assert.equal(h.api.state.batch, null, 'self-test never enters the batch buffer');
-  assert.deepEqual(Object.keys(payloadOf(h)).sort(), ['availability', 'conversationId', 'message']);
+  assert.deepEqual(Object.keys(payloadOf(h)).sort(), ['availability', 'conversationId', 'message', 'testOnly']);
+  assert.equal(payloadOf(h).testOnly, true, 'self-test is marked even when batching is configured');
   assert.equal(payloadOf(h).message, 'Merhaba nasılsınız?');
   assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 60000).length, 0);
 });
@@ -3172,6 +3175,7 @@ test('split: Test Mesajı Yolla uses the same split sender and is removed after 
   assert.equal(h.api.enable(), true);
   trustedClick(testButton(h));
   assert.equal(payloadOf(h).splitCount, 2, 'the self-test uses the configured split count');
+  assert.equal(payloadOf(h).testOnly, true, 'a split self-test is still marked as test-only');
   const inserted = [];
   const originalSet = h.api.dom.setElementText;
   h.api.dom.setElementText = (el, text) => {
@@ -3967,4 +3971,63 @@ test('identity harden 7 fix: a centered stamped row is skipped; a left stamp and
   withClass.api.scan();
   assert.equal(withClass.requests.length, 1, 'an explicit message-in class wins over geometry');
   assert.equal(JSON.parse(withClass.requests[0].details.data).message, 'sınıf mesajı');
+});
+
+// ---------------------------------------------------------------------------
+// Task 8: self-test isolation and residual privacy
+// ---------------------------------------------------------------------------
+
+test('task 8: a re-queued self-test keeps its testOnly marker', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli', crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const realGM = h.sandbox.GM_xmlhttpRequest;
+  h.sandbox.GM_xmlhttpRequest = () => { throw new Error('blocked'); };
+  trustedClick(testButton(h));
+  assert.equal(h.requests.length, 0, 'no request was sent');
+  assert.equal(h.api.state.queue.length, 1, 'the dequeued self-test was restored');
+  h.sandbox.GM_xmlhttpRequest = realGM;
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a later scan pumps the restored self-test');
+  const payload = payloadOf(h);
+  assert.equal(payload.testOnly, true, 'the retry is still a self-test, never a real turn');
+  assert.equal(payload.message, 'Merhaba nasılsınız?');
+});
+
+test('task 8: a real message after a self-test carries no testOnly marker', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli', crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  trustedClick(testButton(h));
+  assert.equal(payloadOf(h).testOnly, true);
+
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Otomatik cevap.');
+  h.composer.textContent = ''; // WhatsApp clears the composer after a real send
+
+  armFreshness(h);
+  h.addRow('REAL_AFTER_TEST', 'gerçek mesaj', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the real message is sent normally');
+  const payload = payloadOf(h, 1);
+  assert.equal(payload.message, 'gerçek mesaj');
+  assert.equal(Object.hasOwn(payload, 'testOnly'), false, 'only the synthetic row is marked');
+  assert.deepEqual(Object.keys(payload).sort(), ['availability', 'conversationId', 'message']);
+});
+
+test('task 8: structured identity details stay out of every status line', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  const status = () => h.body.querySelectorAll('.waar-status')[0].textContent;
+  const dynamic = 'selected-chat-row-mismatch: header="Waffle" selected-row="Başka Kişi" titles="Waffle,Başka Kişi"';
+  h.api.state.lastCancelReason = dynamic;
+  h.api.state.lastError = dynamic;
+  h.api.render();
+  assert.match(status(), /Cancelled:/);
+  assert.match(status(), /Stopped:/);
+  assert.doesNotMatch(status(), /selected-chat-row-mismatch|header=|Başka Kişi|titles=/);
+  assert.equal(h.api.state.lastCancelReason, dynamic, 'the raw code stays in state only');
 });
