@@ -286,6 +286,7 @@ function makeHarness(options = {}) {
     getHeaderTitle: () => fixture.header,
     getHeaderElement: () => fixture.headerEl,
     getHeaderInfoLabel: () => fixture.headerInfoLabel,
+    getHeaderGroupMarker: () => /^(?:Grup bilgisi|Group info|Group information)\b/i.test(fixture.headerInfoLabel || ''),
     getHeaderContactName: () => {
       const match = /^(?:Kişi bilgisi|Contact info|Contact information)\s+(.+)$/i.exec(fixture.headerInfoLabel || '');
       return match ? match[1].trim() : '';
@@ -516,6 +517,7 @@ function makeBrowserHarness(options = {}) {
   if (!api) throw new Error('browser harness: no hook');
   return {
     api, requests, modelRequests, gmValues, timers, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
+    sandbox,
     triggerObserver: () => browserObservers.slice().forEach((observer) => {
       if (observer.callback) observer.callback([]);
     }),
@@ -1159,6 +1161,9 @@ test('opaque bare message IDs fail closed without a verified named contact', () 
   h.header.removeChild(h.infoButton); // phone/title path only
   h.api.setSecret('pair-secret-123');
   h.api.setAvailability('I can reply briefly.');
+  // Leave only the opaque row: a bare ID alone still has no verified recipient.
+  const jidRow = h.list.querySelectorAll('[data-id]')[0];
+  jidRow.parentElement.removeChild(jidRow);
   h.addRow('BARE_OPAQUE_ID', 'merhaba', { timeISO: isoAgo(60000) });
   assert.equal(h.api.enable(), false);
   assert.match(h.api.state.lastError, /opaque|jid|recipient/i);
@@ -3643,4 +3648,280 @@ test('settings: final panel and payload expose no raw JID, opaque ID or personal
   assert.match(payload.conversationId, UUID_RE, 'only the opaque UUID crosses loopback');
   assert.equal(panelButton(h, 'Minimize').tabIndex, 0);
   assert.equal(badgeButton(h).tabIndex, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Task 6: identity hardening (11 bug-hunt findings)
+// ---------------------------------------------------------------------------
+
+const OTHER_UUID = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+
+test('identity harden 1: two chats with the same name get distinct opaque conversation IDs', () => {
+  // Shared generator: without a stable per-chat binding, both lookups collide.
+  const generated = [TEST_UUID, OTHER_UUID];
+  const sharedCrypto = { randomUUID: () => generated.shift() || OTHER_UUID };
+  const a = makeHarness({
+    header: 'Ali Veli', headerInfoLabel: 'Kişi bilgisi Ali Veli',
+    rows: [makeRow('', 'A0', { text: 'eski', incoming: true })],
+    crypto: sharedCrypto
+  });
+  const b = makeHarness({
+    header: 'Ali Veli', headerInfoLabel: 'Kişi bilgisi Ali Veli',
+    rows: [makeRow('', 'B0', { text: 'eski', incoming: true })],
+    crypto: sharedCrypto
+  });
+  b.fixture.chatRowKey = 'chat-row-B'; // a different selected chat, same display name
+  configure(a);
+  configure(b);
+  assert.equal(a.api.enable(), true);
+  // Same persisted GM map (same browser profile): a name-only key would collide.
+  b.gmValues.set('waar.conversationIds', a.gmValues.get('waar.conversationIds'));
+  assert.equal(b.api.enable(), true);
+  assert.match(a.api.state.conversationId, UUID_RE);
+  assert.match(b.api.state.conversationId, UUID_RE);
+  assert.notEqual(a.api.state.conversationId, b.api.state.conversationId,
+    'companion memory must not bleed between two same-name chats');
+
+  armFreshness(a);
+  armFreshness(b);
+  a.fixture.rows.push(makeRow('', 'A1', { text: 'selam', incoming: true, timeISO: isoAgo(60000) }));
+  b.fixture.rows.push(makeRow('', 'B1', { text: 'selam', incoming: true, timeISO: isoAgo(60000) }));
+  a.api.scan();
+  b.api.scan();
+  const pa = JSON.parse(a.requests[0].details.data);
+  const pb = JSON.parse(b.requests[0].details.data);
+  assert.equal(pa.conversationId, a.api.state.conversationId);
+  assert.equal(pb.conversationId, b.api.state.conversationId);
+  assert.doesNotMatch(JSON.stringify([pa, pb]), /Ali Veli|jid:|name:/,
+    'only opaque IDs cross loopback');
+});
+
+test('identity harden 2: a same-title switch with a new stable selected row is rejected', () => {
+  const h = nameHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(makeRow('', 'BARE1', { text: 'merhaba', incoming: true, timeISO: isoAgo(60000) }));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  const request = h.requests[0];
+
+  // Header, composer, pane key and title are reused; only the selected row changed.
+  h.fixture.chatRowKey = 'chat-row-B';
+  h.api.scan();
+  assert.equal(request.aborted, true, 'the new selected row must cancel the reply');
+  assert.equal(h.api.state.paused, true);
+  complete(request, 'Gönderilmemeli.');
+  assert.equal(h.fixture.sendClicks, 0);
+});
+
+test('identity harden 3: bare-ID rows in phone mode are skipped without pausing the chat', () => {
+  const phoneJid = '14155550100@c.us';
+  const h = makeHarness({ rows: [
+    makeRow(phoneJid, `false_${phoneJid}_BASE`, { text: 'eski' }),
+    makeRow('', 'BARE_MEDIA', { hasText: false, text: '' }),
+    makeRow('', 'BARE_SYSTEM', { text: 'silinmiş mesaj' })
+  ] });
+  configure(h);
+  assert.equal(h.api.enable(), true, 'bare rows must not hard-fail a verified phone chat');
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.lastError, '');
+  armFreshness(h);
+  h.fixture.rows.push(makeRow('', 'BARE_FRESH', {
+    text: 'bu mesaja cevap verilmemeli', incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.requests.length, 0, 'bare rows are never replied to in phone mode');
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_GOOD`, 'gerçek mesaj'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a JID-verified message still sends');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'gerçek mesaj');
+});
+
+test('identity harden 4: self-test works in phone mode with a verified recipient row', () => {
+  const h = makeBrowserHarness({ header: '+1 415 555 0100', crypto: { randomUUID: () => TEST_UUID } });
+  h.header.removeChild(h.infoButton); // phone-number path, not a named contact
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.api.state.baselineAt = Date.now();
+  trustedClick(testButton(h));
+  assert.equal(h.api.state.paused, false, 'the self-test must not pause the chat');
+  assert.equal(h.requests.length, 1);
+  const lane = h.list.querySelectorAll('[data-waar-test-row="true"]')[0];
+  assert.ok(lane);
+  const id = lane.querySelectorAll('[data-id]')[0].getAttribute('data-id');
+  assert.ok(id.startsWith('false_' + h.jid + '_'), 'the synthetic row carries the verified JID');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'Merhaba nasılsınız?');
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Telefon modu cevabı.');
+  assert.ok(button && button.clicks >= 1);
+  assert.equal(h.api.state.paused, false);
+});
+
+test('identity harden 5: a transient identity failure re-verifies; a real switch stays paused', () => {
+  const h = makeHarness();
+  configure(h);
+  const originalHeader = h.fixture.headerEl;
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+
+  const originalRows = h.fixture.rows.slice();
+  h.fixture.rows = []; // transient render: no rows yet
+  h.api.scan();
+  assert.equal(h.api.state.paused, true);
+  h.fixture.rows = originalRows;
+  h.api.scan();
+  assert.equal(h.api.state.paused, false, 'a later scan re-verifies and resumes');
+
+  const other = '14155550199@c.us';
+  h.fixture.paneKey = 'pane-B';
+  h.fixture.header = '+1 415 555 0199';
+  h.fixture.headerEl = { id: 'header-B' };
+  h.fixture.rows = [makeRow(other, `false_${other}_O1`, { text: 'hi' })];
+  h.api.scan();
+  assert.equal(h.api.state.paused, true, 'a real switch still pauses');
+
+  h.fixture.paneKey = 'pane-A';
+  h.fixture.header = '+1 415 555 0100';
+  h.fixture.headerEl = originalHeader;
+  h.fixture.rows = originalRows;
+  h.api.scan();
+  assert.equal(h.api.state.paused, true, 'bounce-back never auto-resumes a real switch');
+  assert.equal(h.api.enable(), true, 'only an explicit Enable re-arms');
+});
+
+test('identity harden 6: selected-row lookup stays scoped and prefers the exact title', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  const outside = new El('div', { 'aria-selected': 'true' }); // e.g. a listbox outside the chat list
+  h.body.appendChild(outside);
+  assert.equal(h.api.dom.getSelectedChatRowKey(), 'chat-row-A');
+
+  const chatList = h.body.querySelectorAll('#pane-side')[0];
+  const otherNode = new El('div', { 'aria-selected': 'true' });
+  const otherTitle = new El('span', { title: 'Başka Kişi' });
+  otherNode.appendChild(otherTitle);
+  const otherRow = new El('div', { role: 'row', 'data-testid': 'chat-row-OTHER' });
+  otherRow.appendChild(otherNode);
+  chatList.appendChild(otherRow);
+  assert.equal(h.api.dom.getSelectedChatRowKey(), 'chat-row-A', 'exact title disambiguates');
+
+  h.stableTitle.setAttribute('title', 'Başka Kişi');
+  otherTitle.setAttribute('title', 'Ali Veli');
+  assert.equal(h.api.dom.getSelectedChatRowKey(), 'chat-row-OTHER', 'the exact-title row wins');
+});
+
+test('identity harden 7: class-free stamped rows need LTR and left/live-stamp corroboration', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  const right = h.addRow('BARE_RIGHT', 'yeni mesaj', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000),
+    rect: { left: 1300, right: 1383, width: 83, top: 0, bottom: 20, height: 20 }
+  });
+  const nonLive = '[10:00, 25/11/2026] Waffle: ';
+  right.children[0].children[0].setAttribute('data-pre-plain-text', nonLive);
+  right.setAttribute('data-pre-plain-text', nonLive);
+  h.api.scan();
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.requests.length, 0, 'a right-aligned non-live stamp cannot prove direction');
+
+  h.sandbox.document.documentElement.dir = 'rtl';
+  h.addRow('BARE_RTL', 'rtl mesaj', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'an RTL document cannot use left-alignment as evidence');
+  h.sandbox.document.documentElement.dir = 'ltr';
+
+  h.addRow('BARE_LIVE', 'canlı stamp', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000),
+    rect: { left: 1300, right: 1383, width: 83, top: 0, bottom: 20, height: 20 }
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'the live Turkish stamp mode is still accepted');
+});
+
+test('identity harden 8: sidebar titles inside one chat row normalize to one anchor', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  const stableRow = h.body.querySelectorAll('[data-testid="chat-row-A"]')[0];
+  assert.ok(stableRow);
+  const nested = new El('div', { role: 'row' }); // a nested row inside the same chat item
+  nested.appendChild(new El('span', { title: 'Ali Veli' }));
+  stableRow.appendChild(nested);
+  assert.equal(h.api.dom.getSidebarTitleProblem(), '', 'one chat row, even with nested rows');
+
+  const chatList = h.body.querySelectorAll('#pane-side')[0];
+  const duplicate = new El('div', { role: 'row', 'data-testid': 'chat-row-DUP' });
+  duplicate.appendChild(new El('span', { title: 'Ali Veli' }));
+  chatList.appendChild(duplicate);
+  assert.equal(h.api.dom.getSidebarTitleProblem(), 'ambiguous-chat-list-rows',
+    'two different chat rows are still ambiguous');
+});
+
+test('identity harden 9: an exact group marker rejects an opaque-row chat explicitly', () => {
+  const h = makeBrowserHarness({ header: 'Ekip', rows: [] });
+  h.infoButton.setAttribute('aria-label', 'Grup bilgisi');
+  h.infoButton.setAttribute('title', 'Grup bilgisi');
+  h.addRow('BARE_GROUP', 'merhaba', { noDirection: true, timeISO: isoAgo(60000) });
+  configure(h);
+  assert.equal(h.api.enable(), false);
+  assert.match(h.api.state.lastError, /group/i, 'the group marker is authoritative');
+});
+
+test('identity harden 10: rename, forwarded and group stamps get human skip diagnostics', () => {
+  for (const [stamp, expected] of [
+    ['Kişi bilgisi değişikliği', /contact rename/i],
+    ['Forwarded', /forwarded/i],
+    ['Grup bilgisi', /group stamp/i]
+  ]) {
+    const h = makeBrowserHarness({ header: 'Waffle' });
+    configure(h);
+    assert.equal(h.api.enable(), true);
+    armFreshness(h);
+    h.addRow('STAMP_' + stamp.length, 'yeni mesaj', {
+      noDirection: true, explorer: true, sender: stamp, timeISO: isoAgo(60000)
+    });
+    h.api.scan();
+    assert.equal(h.api.state.paused, false);
+    assert.equal(h.requests.length, 0, 'system stamps never trigger a reply');
+    const status = h.body.querySelectorAll('.waar-status')[0].textContent;
+    assert.match(status, expected, 'the reason is human-readable');
+    assert.doesNotMatch(status, /fresh-row-/, 'no raw code reaches the panel');
+  }
+});
+
+test('identity harden 11: unknown codes and dynamic identity details stay out of aria-live', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  const status = () => h.body.querySelectorAll('.waar-status')[0].textContent;
+  const dynamic = 'selected-chat-row-mismatch: header="Waffle" selected-row="Başka Kişi" titles="Waffle,Başka Kişi"';
+  h.api.state.lastError = dynamic;
+  h.api.render();
+  assert.match(status(), /Stopped:/);
+  assert.match(status(), /could not be completed/i, 'a generic human fallback is shown');
+  assert.doesNotMatch(status(), /selected-chat-row-mismatch|header=|Başka Kişi|titles=/);
+  assert.equal(h.api.state.lastError, dynamic, 'the structured diagnostic stays in state only');
+
+  h.api.state.lastError = 'an-internal-code';
+  h.api.render();
+  assert.doesNotMatch(status(), /an-internal-code/);
+
+  const mismatch = makeBrowserHarness({ header: 'Waffle' });
+  mismatch.stableTitle.setAttribute('title', 'Başka Kişi');
+  configure(mismatch);
+  assert.equal(mismatch.api.enable(), false);
+  assert.match(mismatch.api.state.lastError, /header="Waffle"/, 'diagnostics remain in state');
+  assert.doesNotMatch(mismatch.body.querySelectorAll('.waar-status')[0].textContent,
+    /header=|Başka Kişi|selected-chat-row-mismatch/);
 });

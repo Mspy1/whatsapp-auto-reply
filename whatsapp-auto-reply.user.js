@@ -155,8 +155,15 @@
     'companion-invalid-reply': 'The local companion returned no usable reply. Nothing was sent.',
     'fresh-row-no-text': 'New message skipped: no verified plain text.',
     'fresh-row-direction-unknown': 'New message skipped: sender direction unproven.',
-    'fresh-row-not-fresh': 'New message skipped: timestamp not fresh.'
+    'fresh-row-not-fresh': 'New message skipped: timestamp not fresh.',
+    'fresh-row-recipient-unverified': 'New message skipped: this row has no verified recipient.',
+    'fresh-row-contact-renamed': 'New message skipped: contact rename or system stamp.',
+    'fresh-row-forwarded': 'New message skipped: forwarded message stamp.',
+    'fresh-row-group-stamp': 'New message skipped: group stamp.'
   };
+  // Unknown internal codes (including structured diagnostics) must never be
+  // shown verbatim in the aria-live panel. State keeps the original value.
+  var UNKNOWN_REASON_TEXT = 'The request could not be completed; nothing was sent.';
 
   // Cancel reasons are internal codes. The aria-live status shows human text
   // only; unknown codes fall back to a generic sentence, never to a raw code
@@ -284,7 +291,13 @@
     if (!Number.isInteger(value) || value < 1 || value > MAX_SPLIT_COUNT) return DEFAULT_SPLIT_COUNT;
     return value;
   }
-  function reasonText(code) { return REASON_TEXT[code] || String(code || ''); }
+  function reasonText(code) {
+    if (!code) return '';
+    // A few legacy values carry a human suffix after an em dash; map the code
+    // itself, never the raw string (which could contain identity details).
+    var base = String(code).split(' — ')[0];
+    return REASON_TEXT[base] || UNKNOWN_REASON_TEXT;
+  }
   function cancelText(code) {
     if (!code) return '';
     if (CANCEL_TEXT[code]) return CANCEL_TEXT[code];
@@ -314,6 +327,12 @@
     selectedKey: '',
     selectedRowKey: '',
     selectedPaneKey: '',
+    // Local-only binding captured from the selected chat row at Enable. It
+    // distinguishes same-name chats without putting name/JID/phone on the wire.
+    chatBinding: '',
+    identityMode: '',
+    identitySuspended: false, // a transient verification failure may recover
+    hardSwitch: false, // a real chat switch never auto-resumes
     availability: resolveAvailability(),
     model: String(gmGet(MODEL_KEY, '') || ''),
     effort: String(gmGet(EFFORT_KEY, '') || ''),
@@ -596,22 +615,82 @@
     }
     return unique.length === 1 ? unique[0] : null; // ambiguous -> fail closed
   }
+  // A group marker is authoritative even when the rows carry opaque/bare IDs:
+  // no row-level JID inspection is needed to reject a group conversation.
+  function headerGroupMarker() {
+    var header = api.dom.getHeaderElement();
+    if (!header || !header.querySelectorAll) return false;
+    var values = [];
+    var exact = header.querySelectorAll('button[data-testid="conversation-info-header-button"]');
+    if (exact.length === 1) {
+      values.push(exact[0].getAttribute('aria-label'), exact[0].getAttribute('title'));
+    } else {
+      var nodes = header.querySelectorAll('[aria-label], [title]');
+      for (var i = 0; i < nodes.length; i++) {
+        if (!isVisible(nodes[i])) continue;
+        values.push(nodes[i].getAttribute('aria-label'), nodes[i].getAttribute('title'));
+      }
+    }
+    for (var v = 0; v < values.length; v++) {
+      if (isGroupMarker(values[v])) return true;
+    }
+    return false;
+  }
   function selectedChatRowNode() {
     if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    // Never fall back to every aria-selected node on the page: other listboxes
+    // create false ambiguity. Only the chat-list scopes are authoritative.
     var groups = [
       document.querySelectorAll('#pane-side [aria-selected="true"]'),
-      document.querySelectorAll('[data-testid="chat-list"] [aria-selected="true"]'),
-      document.querySelectorAll('[aria-selected="true"]')
+      document.querySelectorAll('[data-testid="chat-list"] [aria-selected="true"]')
     ];
     var found = [];
-    for (var g = 0; g < groups.length && found.length <= 1; g++) {
+    for (var g = 0; g < groups.length; g++) {
       for (var i = 0; i < groups[g].length; i++) {
         // Presence/uniqueness, not viewport visibility: the selected row can be
         // collapsed or offscreen in the user's layout but still be the selection.
-        if (groups[g][i] && found.indexOf(groups[g][i]) === -1) found.push(groups[g][i]);
+        var node = groups[g][i];
+        if (node && found.indexOf(node) === -1) found.push(node);
       }
     }
-    return found.length === 1 ? found[0] : null;
+    if (found.length <= 1) return found.length === 1 ? found[0] : null;
+    // Several selected rows can be rendered during virtualization. Normalize
+    // to the one exact-title row; anything else fails closed.
+    var expected = normalizeName(api.dom.getHeaderTitle && api.dom.getHeaderTitle());
+    if (expected) {
+      var exact = [];
+      for (var n = 0; n < found.length; n++) {
+        if (nodeHasExactTitle(found[n], expected) && exact.indexOf(found[n]) === -1) {
+          exact.push(found[n]);
+        }
+      }
+      if (exact.length === 1) return exact[0];
+    }
+    return null;
+  }
+  function nodeHasExactTitle(node, expected) {
+    if (!node || !node.querySelectorAll) return false;
+    var titles = node.querySelectorAll('[title]');
+    for (var i = 0; i < titles.length; i++) {
+      if (normalizeName(titles[i].getAttribute('title')) === expected) return true;
+    }
+    return false;
+  }
+  // Several [title] nodes can resolve to different ancestors inside ONE chat
+  // row (nested role=row nodes, preview spans). Normalize all of them to the
+  // outermost chat-row anchor inside the list so one row stays one row.
+  function chatRowAnchor(node, list) {
+    var anchor = null;
+    var current = node;
+    while (current && current !== list) {
+      var testId = current.getAttribute ? String(current.getAttribute('data-testid') || '') : '';
+      if (/chat-row|chat-list-item/i.test(testId)) return current;
+      var role = current.getAttribute ? String(current.getAttribute('role') || '') : '';
+      var selected = current.getAttribute ? String(current.getAttribute('aria-selected') || '') : '';
+      if (role === 'row' || selected === 'true') anchor = current; // outermost wins
+      current = current.parentElement || current.parentNode;
+    }
+    return anchor;
   }
   function selectedChatRowKey() {
     var node = selectedChatRowNode();
@@ -661,9 +740,7 @@
     var rows = [];
     for (var t = 0; t < titled.length; t++) {
       if (normalizeName(titled[t].getAttribute('title')) !== title) continue;
-      var row = titled[t].closest
-        ? titled[t].closest('[role="row"], [aria-selected], [data-testid*="chat-row"]') : null;
-      var anchor = row || titled[t];
+      var anchor = chatRowAnchor(titled[t], list) || titled[t];
       if (rows.indexOf(anchor) === -1) rows.push(anchor);
     }
     if (!rows.length) return 'chat-list-row-missing';
@@ -709,6 +786,7 @@
       var evidence = findHeaderEvidence();
       return evidence ? evidence.label : '';
     },
+    getHeaderGroupMarker: headerGroupMarker,
     getHeaderContactName: function () {
       var evidence = findHeaderEvidence();
       return evidence ? evidence.name : '';
@@ -892,6 +970,24 @@
     if (sender === expected) return { known: true, incoming: true, source: 'stamp' };
     return { known: true, incoming: false, source: 'stamp-other' };
   }
+  // System stamps are not a person speaking. They must never be silently
+  // classified as an outgoing message: report a human skip reason instead.
+  var STAMP_RENAME = /\b(?:kişi bilgisi|contact info|contact information|renamed|changed the (?:subject|name)|adı değiş|isim değiş|ismini değiş)\b/i;
+  var STAMP_FORWARD = /^(?:forwarded|fwd|iletil(?:en|miş))\b/i;
+  var STAMP_GROUP = /^(?:grup bilgisi|group info|group information)\b/i;
+  function stampCategory(row) {
+    var sender = String((row && row.senderLabel) || '');
+    if (STAMP_FORWARD.test(sender)) return 'fresh-row-forwarded';
+    if (STAMP_GROUP.test(sender)) return 'fresh-row-group-stamp';
+    if (STAMP_RENAME.test(sender)) return 'fresh-row-contact-renamed';
+    return '';
+  }
+  // The live Turkish stamp grammar is corroboration in its own right; other
+  // stamp formats need LTR plus a left bubble when no message-in class exists.
+  function isLiveTurkishStamp(row) {
+    return /^\[\d{1,2}:\d{2}(?:\s*(?:AM|PM))?,\s*\d{1,2}\.\d{1,2}\.\d{4}\]\s/
+      .test(String((row && row.prePlain) || ''));
+  }
   function rowDirection(row, expectedName) {
     var className = String(row.directionClass || '');
     var isIn = /\bmessage-in\b/.test(className);
@@ -899,7 +995,16 @@
     if (isIn && !isOut) return { known: true, incoming: true, source: 'class' };
     if (isOut && !isIn) return { known: true, incoming: false, source: 'class' };
     var stamped = stampDirection(row, expectedName);
-    if (stamped.known) return stamped;
+    if (stamped.known) {
+      if (stamped.incoming) {
+        // Geometry is not decoration when there is no explicit class: an RTL
+        // document or a right-hand bubble cannot prove an incoming message.
+        if (!documentIsLtr()) return { known: false };
+        if (!row.geometry || row.geometry === 'left' || isLiveTurkishStamp(row)) return stamped;
+        return { known: false };
+      }
+      return stamped; // a non-matching stamp only says "not the selected contact"
+    }
     // Fixture/adapter rows may declare direction explicitly without a stamp.
     if (!row.senderLabel && !row.geometry) {
       if (row.directionKnown === false) return { known: false };
@@ -931,7 +1036,14 @@
   }
   function contactInfoName(label) { return anchoredName(label); }
   function identityKey(identity) {
-    return identity.jid ? ('jid:' + identity.jid) : ('name:' + identity.name);
+    var base = identity.jid ? ('jid:' + identity.jid) : ('name:' + identity.name);
+    // The stable selected-chat row binding is local only: it separates two
+    // same-name chats in the GM key map, but never enters a /reply payload.
+    var binding = identity && identity.chatBinding;
+    return binding ? base + '#row:' + binding : base;
+  }
+  function captureChatBinding() {
+    return api.dom.getSelectedChatRowKey ? String(api.dom.getSelectedChatRowKey() || '') : '';
   }
 
   function resolveIdentity() {
@@ -949,7 +1061,10 @@
     }
 
     var label = String(api.dom.getHeaderInfoLabel() || '').trim();
-    if (/^(?:Grup bilgisi|Group info|Group information)\b/i.test(label)) return failed('group-chat-rejected');
+    if (/^(?:Grup bilgisi|Group info|Group information)\b/i.test(label) ||
+        (api.dom.getHeaderGroupMarker && api.dom.getHeaderGroupMarker())) {
+      return failed('group-chat-rejected');
+    }
     var labelName = normalizeName(api.dom.getHeaderContactName());
     if (labelName && labelName !== title) return failed('contact-name-mismatch');
     var selectedRowTitle = normalizeName(api.dom.getSelectedChatRowTitle());
@@ -977,11 +1092,16 @@
 
     var nameMode = !!labelName;
     var phoneMode = !!digits && !!jid && canonicalDirectJid(jid) === digits;
-    if (!nameMode && !phoneMode) return failed('header-not-phone-number');
+    if (!nameMode && !phoneMode) {
+      return failed(digits ? 'recipient-not-direct-numeric-jid' : 'header-not-phone-number');
+    }
 
     for (var r = 0; r < rows.length; r++) {
       var candidate = rows[r];
-      if (!nameMode && !candidate.jid) return failed('opaque-message-id-unverifiable');
+      // A bare-ID row in a phone-number chat is unverifiable, not fatal: skip
+      // it for this snapshot (media/deleted/system rows are common) and never
+      // answer it. Other, JID-verified messages remain usable.
+      if (!nameMode && !candidate.jid) { markUnverifiable(candidate); continue; }
       if (!nameMode || candidate.jid) continue; // JID-verified rows need no direction evidence
       if (!candidate.hasText) { // deleted/media/system row: no plain-text body
         markUnverifiable(candidate);
@@ -1108,6 +1228,7 @@
     state.capturedHeader = api.dom.getHeaderElement();
     state.capturedComposer = api.dom.getComposer();
     state.capturedHeaderAttrs = headerAttrs();
+    state.capturedRowKey = captureChatBinding();
   }
   function resetTypingFromDom() {
     state.composing = false;
@@ -1171,7 +1292,13 @@
     if (!random) {
       random = String(Date.now()) + String(Math.floor(Math.random() * 1000000000));
     }
-    var base = 'waar-test-' + random; // bare ID: no jid prefix, no underscores
+    // Name mode accepts a bare ID (stamp proves direction). Phone mode needs
+    // the verified JID prefix, otherwise the row itself fails recipient checks
+    // and the self-test pauses the chat.
+    var base = 'waar-test-' + random;
+    if (state.identityMode === 'phone' && state.selectedJid) {
+      base = 'false_' + state.selectedJid + '_' + base;
+    }
     var existing = new Set();
     var rows = api.dom.getRenderedRows();
     for (var i = 0; i < rows.length; i++) if (rows[i] && rows[i].id) existing.add(rows[i].id);
@@ -1201,6 +1328,7 @@
     var row = document.createElement('div');
     row.setAttribute('data-id', id);
     row.setAttribute('data-testid', 'conv-msg-' + id);
+    row.setAttribute('class', 'message-in'); // direction is explicit, never inferred
     var bubble = document.createElement('div');
     bubble.setAttribute('data-testid', 'msg-container');
     bubble.setAttribute('style', 'width:35%;margin-left:6%;height:30px');
@@ -1332,6 +1460,10 @@
       state.selectedKey = '';
       state.selectedPaneKey = '';
       state.conversationId = '';
+      state.chatBinding = '';
+      state.identityMode = '';
+      state.identitySuspended = false;
+      state.hardSwitch = false;
       state.paused = true;
       state.lastError = id.reason;
       state.lastCancelReason = ''; // a failed Enable must not show a stale cancellation
@@ -1343,8 +1475,14 @@
     state.selectedJid = id.jid;
     state.selectedDigits = id.digits || id.name;
     state.selectedName = id.name;
-    state.selectedKey = identityKey(id);
+    state.chatBinding = captureChatBinding(); // stable, local-only chat row binding
+    state.identityMode = id.mode;
+    state.selectedKey = identityKey({
+      jid: id.jid, name: id.name, chatBinding: state.chatBinding
+    });
     state.selectedPaneKey = id.paneKey;
+    state.identitySuspended = false;
+    state.hardSwitch = false;
     // Local lookup keyed by the internal identity; only the random ID is sent.
     state.conversationId = ensureConversationId(state.selectedKey);
     state.baselineIds = rows.map(function (r) { return r.id; });
@@ -1377,6 +1515,10 @@
     state.selectedRowKey = '';
     state.selectedPaneKey = '';
     state.conversationId = '';
+    state.chatBinding = '';
+    state.identityMode = '';
+    state.identitySuspended = false;
+    state.hardSwitch = false;
     state.baselineAt = 0;
     state.baselineIds = [];
     state.anchor = [];
@@ -1651,6 +1793,16 @@
     resetTypingFromDom();
     cancelPending(reason || 'navigation-intent');
   }
+  // WhatsApp reorders sidebar rows with positional test ids; that is a benign
+  // "reorder", not a switch. A different stable selected row is a switch.
+  function rowKeyIndicatesSwitch() {
+    var current = captureChatBinding();
+    var captured = String(state.capturedRowKey || '');
+    if (!captured || !current || current === captured) return false;
+    if (/^(?:list|chat)-item-\d+$/i.test(current)) return false;
+    if (/^(?:list|chat)-item-\d+$/i.test(captured)) return false;
+    return true;
+  }
   function detectTransition() {
     if (!state.selectedKey) return;
     var sidebarProblem = api.dom.getSidebarTitleProblem ? api.dom.getSidebarTitleProblem() : '';
@@ -1666,13 +1818,19 @@
         !api.dom.isSameNode(api.dom.getComposer(), state.capturedComposer) ||
         !!sidebarProblem) {
       state.paused = true;
+      state.hardSwitch = true; // a real transition cannot auto-resume later
+      state.identitySuspended = false;
       state.lastError = sidebarProblem || 'navigation-transition';
       notifyNavigationIntent('navigation-transition');
     }
   }
 
   function sameRecipient(identity) {
-    return !!state.selectedKey && identityKey(identity) === state.selectedKey;
+    return !!state.selectedKey && identityKey({
+      jid: identity.jid,
+      name: identity.name,
+      chatBinding: state.chatBinding
+    }) === state.selectedKey;
   }
 
   // A sidebar title can disappear briefly while WhatsApp virtualizes rows.
@@ -1683,7 +1841,21 @@
       api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader) &&
       headerAttrs() === state.capturedHeaderAttrs &&
       api.dom.isSameNode(api.dom.getComposer(), state.capturedComposer) &&
-      api.dom.getPaneKey() === state.selectedPaneKey;
+      api.dom.getPaneKey() === state.selectedPaneKey &&
+      !rowKeyIndicatesSwitch();
+  }
+
+  // After a transient verification failure a later scan may resume, but only
+  // when every captured anchor still matches and no real switch was observed.
+  function canResumeSuspended(identity) {
+    var sidebarProblem = api.dom.getSidebarTitleProblem ? api.dom.getSidebarTitleProblem() : '';
+    return !state.hardSwitch &&
+      api.dom.isSameNode(api.dom.getMainRoot(), state.capturedRoot) &&
+      api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader) &&
+      headerAttrs() === state.capturedHeaderAttrs &&
+      api.dom.isSameNode(api.dom.getComposer(), state.capturedComposer) &&
+      identity.paneKey === state.selectedPaneKey &&
+      !rowKeyIndicatesSwitch() && !sidebarProblem;
   }
 
   function verifyContext() {
@@ -1691,6 +1863,7 @@
     if (!state.selectedKey) return failed('no-contact-selected');
     var id = resolveIdentity();
     if (!id.ok) return id;
+    if (rowKeyIndicatesSwitch()) return failed('selected-chat-row-changed');
     if (!sameRecipient(id) || id.paneKey !== state.selectedPaneKey) return failed('recipient-or-pane-changed');
     if (!api.dom.isSameNode(api.dom.getMainRoot(), state.capturedRoot)) return failed('root-changed');
     if (!api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader)) return failed('header-changed');
@@ -2205,6 +2378,8 @@
   }
   function eligibleFresh(row) {
     if (!row || !row.id || !row.text || !row.text.trim()) return false;
+    if (stampCategory(row)) return false; // system stamps are never a person's message
+    if (!row.jid && state.identityMode !== 'name') return false; // unverified recipient
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
     if (!direction.known || !direction.incoming) return false;
     // Only the active synthetic self-test row is waived: a same-minute Enable
@@ -2219,6 +2394,11 @@
   function freshSkipReason(row) {
     if (!row || !row.id) return null;
     if (!row.text || !row.text.trim()) return { reason: 'fresh-row-no-text', row: row };
+    var category = stampCategory(row);
+    if (category) return { reason: category, row: row };
+    if (!row.jid && state.identityMode !== 'name' && state.selectedJid) {
+      return { reason: 'fresh-row-recipient-unverified', row: row };
+    }
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
     if (!direction.known) return { reason: 'fresh-row-direction-unknown', row: row };
     if (!direction.incoming) return null;
@@ -2245,7 +2425,7 @@
     if (!direction.known || !direction.incoming) return null; // normal outgoing: silent skip
     if (row.jid) {
       if (state.selectedJid && row.jid !== state.selectedJid) return null;
-    } else if (!state.selectedName) {
+    } else if (state.identityMode !== 'name' || !state.selectedName) {
       return null; // opaque IDs only for the explicitly selected named contact
     }
     state.processed.add(row.id); // only once the row is fully eligible
@@ -2260,7 +2440,10 @@
     var identity = resolveIdentity();
 
     if (state.selectedKey) {
-      if (!identity.ok || !sameRecipient(identity) || identity.paneKey !== state.selectedPaneKey) {
+      var recipientChanged = identity.ok &&
+        (!sameRecipient(identity) || identity.paneKey !== state.selectedPaneKey ||
+          rowKeyIndicatesSwitch());
+      if (!identity.ok || recipientChanged) {
         // A sidebar row hidden by virtualization is not a chat switch: keep
         // the live buffer/pending reply; verification still fails closed above.
         if (!identity.ok && identity.reason === 'chat-list-row-missing' && stableIdentityUnchanged()) {
@@ -2270,8 +2453,24 @@
         state.paused = true;
         state.lastError = identity.ok ? 'recipient-changed-paused' : identity.reason;
         state.lastBlocked = '';
+        if (recipientChanged) state.hardSwitch = true;
+        else state.identitySuspended = true;
         cancelPending('identity-failure');
         markAndRebaseline(ids);
+        render();
+        return;
+      }
+      if (state.identitySuspended) {
+        // A transient identity re-render must be re-verified before the bot
+        // stays paused; a real switch never resumes without explicit Enable.
+        if (!state.hardSwitch && canResumeSuspended(identity)) {
+          state.identitySuspended = false;
+          state.paused = false;
+          state.lastError = '';
+          markAndRebaseline(ids); // never replay history seen during the pause
+          render();
+          return;
+        }
         render();
         return;
       }
