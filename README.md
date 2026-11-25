@@ -23,6 +23,7 @@ OpenAI documents [Sign in with ChatGPT for local personal and open-source apps](
    - **Enable for this contact** — starts automatic AI replies immediately.
    - **Disable** — stops everything and clears selection.
    - **Companion pairing secret** / **Save secret** — one-time local pairing.
+   - **Test Mesajı Yolla** — injects one simulated incoming message (`Merhaba nasılsınız?`) from the selected contact and runs the full generation/send path, so you can verify the bot without another person. It only works while Enabled; the synthetic row is removed after the reply or timeout.
    - **Model & effort** — optional model and reasoning effort selection.
    - **F8** toggles Enable/Disable; **F9** focuses Enable.
 

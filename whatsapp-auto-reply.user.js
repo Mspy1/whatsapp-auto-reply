@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp One-Contact Auto-Reply (local companion, fail-closed)
 // @namespace    https://example.invalid/waar
-// @version      0.7.1
+// @version      0.7.2
 // @description  Keyboard-operated, fail-closed auto-reply for ONE explicitly selected 1:1 chat (verified phone number or confirmed display name). Only two states: enabled sends replies automatically, disabled does nothing. Local opaque per-conversation memory; stable chat binding; optional model/effort; F8 toggles Enable/Disable. Replies come from a local companion app, never from page tokens.
 // @match        https://web.whatsapp.com/*
 // @sandbox      DOM
@@ -72,6 +72,10 @@
  *    single reply is not retried.
  *  - Live DOM evidence not verified: rendered times vs. true server send time;
  *    background-tab throttling can delay detection and missing DOM fails shut.
+ *  - Self-test: "Test Mesajı Yolla" injects one purpose-built synthetic row
+ *    with an exact stamped sender and "Merhaba nasılsınız?"; only its own unique
+ *    ID is exempt from minute freshness, forwarded through the same generation
+ *    +send path, then removed after the send or a 25s timeout.
  */
 (function () {
   'use strict';
@@ -81,7 +85,7 @@
   if (typeof location === 'undefined' || !location) return;
   if (location.protocol !== 'https:' || location.hostname !== 'web.whatsapp.com') return;
 
-  var BUILD = '0.7.1';
+  var BUILD = '0.7.2';
   var COMPANION_URL = 'http://127.0.0.1:8765/reply';
   var MODELS_URL = 'http://127.0.0.1:8765/models';
   var SECRET_KEY = 'waar.pairingSecret';
@@ -99,6 +103,10 @@
   var MAX_PROCESSED = 1000;
   var MAX_QUEUE = 20;
   var TIMEOUT_MS = 20000;
+  // Self-test affordance: one synthetic inbound row, no second person needed.
+  var TEST_MESSAGE = 'Merhaba nasılsınız?';
+  var TEST_TIMEOUT_MS = 25000;
+  var MAX_TEST_FRESH = 8;
 
   var REASON_TEXT = {
     'header-not-phone-number': 'The active chat cannot be verified as a phone number or as a confirmed named contact.',
@@ -266,7 +274,14 @@
     capturedRowKey: '',
     lastError: '',
     lastCancelReason: '',
-    lastBlocked: ''
+    lastBlocked: '',
+    // Only synthetic self-test row IDs ever enter this set. Real rows are
+    // never added, so the freshness bypass cannot make old history eligible.
+    testFreshIds: new Set(),
+    testRowId: '',
+    testRowNode: null,
+    testTimer: null,
+    testStatus: ''
   };
 
   var els = {};
@@ -705,6 +720,7 @@
       if (view.blocked) lines.push('Waiting: ' + view.blocked);
       if (view.error) lines.push('Stopped: ' + view.error);
       if (view.cancelReason) lines.push('Cancelled: ' + view.cancelReason);
+      if (view.testStatus) lines.push(view.testStatus); // self-test result, verbatim and concise
       els.status.textContent = lines.join('\n'); // untrusted text is never parsed as HTML
       els.status.style.whiteSpace = 'pre-line';
     }
@@ -993,6 +1009,7 @@
       queueOverflow: state.queueOverflow,
       error: state.lastError ? reasonText(state.lastError) : '',
       cancelReason: state.lastCancelReason ? reasonText(state.lastCancelReason) : '',
+      testStatus: state.testStatus || '',
       pending: !!state.pending
     };
     var json = JSON.stringify(view);
@@ -1030,8 +1047,150 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Self-test row (0.7.2)
+  // A button injects exactly one synthetic inbound message so the whole
+  // generation+send path can be exercised without a second person. The row is
+  // built from scratch (never cloned): cloning a live row lost the sender stamp.
+  // Only its own unique ID can bypass freshness/dedupe; nothing here changes
+  // how a real row is verified.
+  // -------------------------------------------------------------------------
+
+  function twoDigits(value) { return (value < 10 ? '0' : '') + String(value); }
+  function testStamp() {
+    var d = new Date();
+    return '[' + twoDigits(d.getHours()) + ':' + twoDigits(d.getMinutes()) + ', ' +
+      twoDigits(d.getDate()) + '.' + twoDigits(d.getMonth() + 1) + '.' + d.getFullYear() + '] ' +
+      String(state.selectedName || '') + ': ';
+  }
+  function newTestRowId() {
+    var random = '';
+    try {
+      var c = (typeof crypto !== 'undefined' && crypto) ? crypto :
+        ((typeof window !== 'undefined' && window && window.crypto) ? window.crypto : null);
+      if (c && typeof c.randomUUID === 'function') {
+        random = String(c.randomUUID() || '').replace(/[^0-9a-zA-Z]/g, '').slice(0, 16);
+      } else if (c && typeof c.getRandomValues === 'function') {
+        var bytes = new Uint8Array(8);
+        c.getRandomValues(bytes);
+        for (var b = 0; b < bytes.length; b++) random += hex(bytes[b], 2);
+      }
+    } catch (e) { random = ''; }
+    if (!random) {
+      random = String(Date.now()) + String(Math.floor(Math.random() * 1000000000));
+    }
+    var base = 'waar-test-' + random; // bare ID: no jid prefix, no underscores
+    var existing = new Set();
+    var rows = api.dom.getRenderedRows();
+    for (var i = 0; i < rows.length; i++) if (rows[i] && rows[i].id) existing.add(rows[i].id);
+    var id = base;
+    var suffix = 0;
+    while (existing.has(id)) { suffix += 1; id = base + '-' + suffix; }
+    return id;
+  }
+  function lastRenderedLane(root) {
+    if (!root || !root.querySelectorAll) return null;
+    var nodes = root.querySelectorAll('[data-id]');
+    if (!nodes.length) return null;
+    var last = nodes[nodes.length - 1];
+    var lane = null;
+    if (last.getAttribute && last.getAttribute('role') === 'row') lane = last;
+    else if (typeof last.closest === 'function') lane = last.closest('[role="row"]');
+    if (!lane || !root.contains(lane) || !(lane.parentNode || lane.parentElement)) lane = last;
+    return lane;
+  }
+  function insertTestRow() {
+    var root = findRoot();
+    if (!root || !root.appendChild) return null;
+    var id = newTestRowId();
+    var lane = document.createElement('div');
+    lane.setAttribute('role', 'row');
+    lane.setAttribute('data-waar-test-row', 'true');
+    var row = document.createElement('div');
+    row.setAttribute('data-id', id);
+    row.setAttribute('data-testid', 'conv-msg-' + id);
+    var bubble = document.createElement('div');
+    bubble.setAttribute('data-testid', 'msg-container');
+    bubble.setAttribute('style', 'width:35%;margin-left:6%;height:30px');
+    var body = document.createElement('div');
+    body.setAttribute('class', 'copyable-text');
+    body.setAttribute('data-pre-plain-text', testStamp());
+    var selectable = document.createElement('span');
+    selectable.setAttribute('class', 'selectable-text copyable-text');
+    var inner = document.createElement('span');
+    inner.textContent = TEST_MESSAGE;
+    selectable.appendChild(inner);
+    body.appendChild(selectable);
+    bubble.appendChild(body);
+    row.appendChild(bubble);
+    lane.appendChild(row);
+    var reference = lastRenderedLane(root);
+    var parent = reference ? (reference.parentNode || reference.parentElement) : null;
+    if (parent && typeof parent.insertBefore === 'function') parent.insertBefore(lane, reference.nextSibling);
+    else if (parent && typeof parent.appendChild === 'function') parent.appendChild(lane);
+    else root.appendChild(lane);
+    return { id: id, node: lane };
+  }
+  function removeTestRow(statusText) {
+    var id = state.testRowId;
+    var node = state.testRowNode;
+    state.testRowId = '';
+    state.testRowNode = null;
+    if (id) state.testFreshIds.delete(id);
+    if (node && node.parentElement && typeof node.parentElement.removeChild === 'function') {
+      try { node.parentElement.removeChild(node); } catch (e) { /* already gone */ }
+    }
+    if (state.testTimer) {
+      try { clearTimeout(state.testTimer); } catch (e) { /* noop */ }
+      state.testTimer = null;
+    }
+    if (id && statusText) state.testStatus = statusText;
+    return !!id;
+  }
+  function clearTestState() {
+    removeTestRow('');
+    state.testFreshIds.clear();
+  }
+  function sendTestMessage() {
+    if (state.paused || !state.selectedKey || !state.selectedName || !verifyContext().ok) {
+      state.testStatus = 'Enable first';
+      render();
+      return false;
+    }
+    if (state.testRowId) {
+      state.testStatus = 'Test message already running';
+      render();
+      return false; // one synthetic message at a time: no double-send
+    }
+    var inserted = insertTestRow();
+    if (!inserted) {
+      state.testStatus = 'Enable first';
+      render();
+      return false;
+    }
+    state.testRowId = inserted.id;
+    state.testRowNode = inserted.node;
+    state.testFreshIds.add(inserted.id);
+    while (state.testFreshIds.size > MAX_TEST_FRESH) {
+      var oldest = state.testFreshIds.values().next();
+      if (oldest.done) break;
+      if (oldest.value === inserted.id) break;
+      state.testFreshIds.delete(oldest.value);
+    }
+    state.testStatus = 'Test message running';
+    render();
+    state.testTimer = setTimeout(function () {
+      if (!state.testRowId) return;
+      removeTestRow('Test message timed out');
+      render();
+    }, TEST_TIMEOUT_MS);
+    scan(); // the observer will fire too; processed-dedupe absorbs the second scan
+    return true;
+  }
+
   function cancelPending(reason) {
     state.epoch += 1;
+    removeTestRow('');
     var pending = state.pending;
     state.pending = null;
     stopTimer();
@@ -1055,6 +1214,7 @@
   }
 
   function enable() {
+    clearTestState();
     cancelPending('re-enabled');
     var id = resolveIdentity();
     if (!id.ok) {
@@ -1097,6 +1257,7 @@
 
   // Disable replaces pause: abort pending work and clear the selection.
   function disable() {
+    clearTestState();
     cancelPending('disabled');
     state.paused = true;
     state.selectedJid = null;
@@ -1372,6 +1533,7 @@
   }
 
   function finishPending(reason) {
+    removeTestRow('');
     state.pending = null;
     stopTimer();
     if (reason) state.lastCancelReason = reason;
@@ -1488,6 +1650,7 @@
         cleanup();
         api.dom.clickElement(button); // captured reference, never requery
         state.pending = null;
+        removeTestRow('Test message sent');
         render();
         pumpQueue();
         return;
@@ -1624,10 +1787,16 @@
     render();
   }
 
+  function isTestFresh(row) {
+    return !!row && !!row.id && state.testRowId === row.id && state.testFreshIds.has(row.id);
+  }
   function eligibleFresh(row) {
     if (!row || !row.id || !row.text || !row.text.trim()) return false;
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
     if (!direction.known || !direction.incoming) return false;
+    // Only the active synthetic self-test row is waived: a same-minute Enable
+    // always predates its minute-level stamp. Real rows still need a timestamp.
+    if (isTestFresh(row)) return true;
     return parseRowTimestamp(row).ok;
   }
 
@@ -1640,6 +1809,7 @@
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
     if (!direction.known) return { reason: 'fresh-row-direction-unknown', row: row };
     if (!direction.incoming) return null;
+    if (isTestFresh(row)) return null; // active synthetic self-test row only
     if (!parseRowTimestamp(row).ok) return { reason: 'fresh-row-not-fresh', row: row };
     return null;
   }
@@ -1814,7 +1984,8 @@
     disable: disable,
     secret: promptForSecret,
     models: toggleSubPanel,
-    closeModels: closeSubPanel
+    closeModels: closeSubPanel,
+    testMessage: sendTestMessage
   };
   function onButtonClick(event, action) {
     if (!isTrusted(event)) return; // reject synthetic clicks
@@ -2101,6 +2272,13 @@
     addButton(actions, 'Disable', 'disable', 'waar-pill waar-pill-danger');
     panel.appendChild(actions);
 
+    var testActions = document.createElement('div');
+    testActions.setAttribute('data-waar-ui', '');
+    setClass(testActions, 'waar-actions');
+    els.testButton = addButton(testActions, 'Test Mesajı Yolla', 'testMessage', 'waar-pill',
+      'Simulate one incoming "Merhaba nasılsınız?" message from the selected contact');
+    panel.appendChild(testActions);
+
     els.secretField = addField(panel, 'Companion pairing secret', 'password', 'Save secret',
       function (value) { setSecret(value); });
     els.secretWrap = els.secretField.wrap;
@@ -2197,6 +2375,7 @@
     validConversationId: validConversationId,
     toggleEnabled: toggleEnabled,
     togglePause: togglePause,
+    sendTestMessage: sendTestMessage,
     setAvailability: setAvailability,
     setSecret: setSecret,
     saveSecret: setSecret,

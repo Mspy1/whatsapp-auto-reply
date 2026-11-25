@@ -53,6 +53,18 @@ class El {
     if (index !== -1) { this.children.splice(index, 1); child.parentElement = null; }
     return child;
   }
+  insertBefore(child, ref) {
+    const index = ref ? this.children.indexOf(ref) : -1;
+    child.parentElement = this;
+    if (index === -1) this.children.push(child);
+    else this.children.splice(index, 0, child);
+    return child;
+  }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const siblings = this.parentElement.children;
+    return siblings[siblings.indexOf(this) + 1] || null;
+  }
   addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
   dispatchEvent(event) {
     if (event.inputType === 'insertText') this.textContent = String(this.textContent || '') + String(event.data || '');
@@ -174,6 +186,10 @@ function failModel(h, status = 503) {
   request.onload({ status, responseText: 'not json' });
 }
 function trustedClick(el) { el.dispatchEvent({ type: 'click', isTrusted: true }); }
+function testButton(h) {
+  return h.body.querySelectorAll('[role="group"]')[0].querySelectorAll('button')
+    .find((b) => b.textContent === 'Test Mesajı Yolla');
+}
 function nodesWithClass(root, name) {
   return root.querySelectorAll('*').filter((el) => String(el.getAttribute('class') || '').includes(name));
 }
@@ -507,7 +523,7 @@ test('production source is scoped, sandboxed and does not expose the test hook',
   assert.match(SOURCE, /Kişi bilgisi/);
   assert.match(SOURCE, /Contact info/);
   assert.match(SOURCE, /DD\.MM\.YYYY/);
-  assert.match(SOURCE, /@version      0\.7\.1/);
+  assert.match(SOURCE, /@version      0\.7\.2/);
   assert.match(SOURCE, /waar\.conversationIds/);
   assert.match(SOURCE, /randomUUID/);
   assert.match(SOURCE, /getRandomValues/);
@@ -1482,8 +1498,8 @@ test('modern glass panel keeps its head style and minimal aria-live status (brow
   const h = makeBrowserHarness({ header: 'Ali Veli' });
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   assert.ok(panel, 'panel exists');
-  assert.equal(panel.getAttribute('data-waar-build'), '0.7.1');
-  assert.match(panel.getAttribute('aria-label') || '', /0\.7\.1/);
+  assert.equal(panel.getAttribute('data-waar-build'), '0.7.2');
+  assert.match(panel.getAttribute('aria-label') || '', /0\.7\.2/);
   assert.equal(panel.getAttribute('class'), 'waar-panel');
   const styleNode = h.head.children.find((node) => node.id === 'waar-panel-style');
   assert.ok(styleNode, 'style id lives in head, not in the panel');
@@ -1497,12 +1513,12 @@ test('modern glass panel keeps its head style and minimal aria-live status (brow
   assert.doesNotMatch(panel.children[0].textContent, /Preview ready|DRY|LIVE/);
 });
 
-test('panel keeps only Enable, Disable, secret, disclosure and one AI chip (browser DOM)', () => {
+test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI chip (browser DOM)', () => {
   const h = makeBrowserHarness();
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   const buttons = panel.querySelectorAll('button');
   assert.deepEqual(buttons.map((b) => b.textContent), [
-    'Enable for this contact', 'Disable', 'Save secret', 'Model & effort', 'Close'
+    'Enable for this contact', 'Disable', 'Test Mesajı Yolla', 'Save secret', 'Model & effort', 'Close'
   ]);
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
@@ -2437,4 +2453,147 @@ test('the opaque ID and the identity map are never rendered in page text (browse
   assert.equal(text.includes(TEST_UUID), false, 'the ID is not shown');
   assert.equal(text.includes('waar.conversationIds'), false, 'the map is not shown');
   assert.equal(text.includes('jid:'), false, 'the internal identity key is not shown');
+});
+
+// ---------------------------------------------------------------------------
+// 0.7.2: "Test Mesajı Yolla" self-test row (browser DOM)
+// ---------------------------------------------------------------------------
+
+test('self-test button injects the exact row, posts once, sends via composer, then removes the row', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli', crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.api.state.baselineAt = Date.now(); // same-minute enable: the stamp alone is stale
+  const button = testButton(h);
+  assert.ok(button, 'the exact button label exists');
+  trustedClick(button);
+
+  assert.equal(h.api.state.paused, false, 'the bot stays enabled');
+  assert.equal(h.requests.length, 1, 'exactly one /reply POST');
+  const lanes = h.list.querySelectorAll('[data-waar-test-row="true"]');
+  assert.equal(lanes.length, 1);
+  const lane = lanes[0];
+  assert.equal(lane.tag, 'div');
+  assert.equal(lane.getAttribute('role'), 'row');
+  assert.equal(h.list.children[h.list.children.length - 1], lane, 'appended after the last rendered row');
+
+  const row = lane.querySelectorAll('[data-id]')[0];
+  assert.ok(row);
+  const id = row.getAttribute('data-id');
+  assert.match(id, /^waar-test-/);
+  assert.equal(id.includes('_'), false, 'unique bare id, not a parsed jid row');
+  assert.equal(row.getAttribute('data-testid'), `conv-msg-${id}`);
+  const bubble = row.querySelectorAll('[data-testid="msg-container"]')[0];
+  assert.ok(bubble);
+  assert.equal(bubble.getAttribute('style'), 'width:35%;margin-left:6%;height:30px');
+  const body = bubble.querySelectorAll('.copyable-text[data-pre-plain-text]')[0];
+  assert.ok(body);
+  assert.match(body.getAttribute('data-pre-plain-text'),
+    /^\[\d{2}:\d{2}, \d{2}\.\d{2}\.\d{4}\] Ali Veli: $/);
+  const selectable = body.querySelectorAll('span.selectable-text.copyable-text')[0];
+  assert.ok(selectable, 'inner span.selectable-text.copyable-text exists');
+  assert.equal(selectable.querySelectorAll('span')[0].textContent, 'Merhaba nasılsınız?');
+
+  const payload = payloadOf(h);
+  assert.equal(payload.message, 'Merhaba nasılsınız?');
+  assert.equal(payload.conversationId, TEST_UUID, 'only the opaque conversation id crosses loopback');
+  assert.equal(payload.availability, 'I can reply briefly.');
+
+  let sendControl = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!sendControl) sendControl = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Otomatik cevap.');
+  assert.equal(h.composer.textContent, 'Otomatik cevap.');
+  assert.ok(sendControl && sendControl.clicks >= 1, 'the generated reply really goes through the composer');
+  assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 0, 'synthetic row removed after send');
+  assert.equal(h.api.state.testRowId, '');
+  assert.equal(h.api.state.testFreshIds.has(id), false);
+  assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /Test message sent/);
+});
+
+test('self-test button while disabled does nothing and shows only Enable first', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.state.paused, true);
+  trustedClick(testButton(h));
+  assert.equal(h.requests.length, 0, 'no POST while disabled');
+  assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 0, 'no row inserted');
+  assert.equal(h.api.state.testRowId, '');
+  assert.equal(h.api.state.testFreshIds.size, 0);
+  assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /Enable first/);
+  assert.equal(h.api.state.lastError, '');
+
+  // Disabling an armed bot also revokes the affordance.
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.disable(), true);
+  trustedClick(testButton(h));
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 0);
+});
+
+test('repeated self-test clicks send the same synthetic id only once', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const button = testButton(h);
+  trustedClick(button);
+  trustedClick(button);
+  trustedClick(button);
+  assert.equal(h.requests.length, 1, 'no double generation from repeated clicks');
+  const lanes = h.list.querySelectorAll('[data-waar-test-row="true"]');
+  assert.equal(lanes.length, 1, 'only one synthetic row is present');
+  const id = lanes[0].querySelectorAll('[data-id]')[0].getAttribute('data-id');
+  assert.equal(h.api.state.testFreshIds.size, 1);
+  const seen = Array.from(h.api.state.processed).filter((value) => value === id);
+  assert.equal(seen.length, 1, 'dedupe records the synthetic id exactly once');
+
+  let sendControl = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!sendControl) sendControl = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Tek cevap.');
+  assert.ok(sendControl && sendControl.clicks >= 1);
+  assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 0);
+  h.composer.textContent = ''; // WhatsApp clears the composer after a real send
+  h.footer.removeChild(sendControl);
+
+  trustedClick(button); // a new click after completion is a new test, with a new id
+  assert.equal(h.requests.length, 2);
+  const ids = h.list.querySelectorAll('[data-id]').map((el) => el.getAttribute('data-id'));
+  assert.notEqual(ids[ids.length - 1], id, 'the new synthetic row has a new id');
+});
+
+test('testFreshIds never makes a real old row fresh', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const old = h.addRow('REAL_OLD', 'eski gerçek mesaj', {
+    noDirection: true, explorer: true, sender: 'Ali Veli'
+  });
+  old.children[0].children[0].setAttribute('data-pre-plain-text', '[10:00, 01.01.2020] Ali Veli: ');
+  h.api.state.testFreshIds.add('waar-test-gone'); // stale flag, not this row
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'a real stale message stays stale');
+  assert.match(h.api.state.lastBlocked, /timestamp not fresh/);
+  assert.equal(h.api.state.testFreshIds.has(old.getAttribute('data-id')), false,
+    'the real row id is never in the self-test set');
+});
+
+test('self-test payload carries no raw name, phone number or JID (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle', crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  trustedClick(testButton(h));
+  const payload = payloadOf(h);
+  assert.deepEqual(Object.keys(payload).sort(), ['availability', 'conversationId', 'message']);
+  const json = JSON.stringify(payload);
+  assert.equal(payload.message, 'Merhaba nasılsınız?');
+  for (const secret of ['Waffle', h.jid, '14155550100', 'c.us', 'selectedName', 'testRowId']) {
+    assert.equal(json.includes(secret), false, `${secret} must not appear in the payload`);
+  }
 });
