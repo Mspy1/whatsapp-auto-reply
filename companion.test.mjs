@@ -167,13 +167,28 @@ describe('validateReplyBody', () => {
     assert.deepEqual(r.value, { message: 'Are you coming?', availability: note });
   });
 
-  test('rejects extra keys, missing keys and arrays', () => {
+  test('rejects extra keys, missing message/messages and arrays', () => {
     for (const bad of [
       { message: 'hi', availability: 'busy', extra: 1 },
-      { message: 'hi' },
       { availability: 'busy' },
       ['hi', 'busy'],
     ]) assert.equal(validateReplyBody(bad).ok, false);
+  });
+
+  test('accepts availability-absent single-key bodies with a safe empty note', () => {
+    const single = validateReplyBody({ message: 'hi' });
+    assert.equal(single.ok, true);
+    assert.equal(single.value.message, 'hi');
+    assert.equal(single.value.availability, '');
+
+    const batch = validateReplyBody({ messages: ['hi'] });
+    assert.equal(batch.ok, true);
+    assert.deepEqual(batch.value.messages, ['hi']);
+    assert.equal(batch.value.availability, '');
+
+    const instructions = buildInstructions(batch.value.availability);
+    assert.doesNotMatch(instructions, /undefined/);
+    assert.match(instructions, /<availability_note><\/availability_note>/);
   });
 
   test('rejects wrong types, empty/whitespace message and oversize message', () => {
@@ -1854,6 +1869,30 @@ describe('batch reply protocol (task 2)', () => {
         ],
       });
       assert.equal(await storage.get(historyFileName(BATCH_CID2)), null);
+    } finally { await companion.stop(); }
+  });
+
+  test('batch: an availability-absent body generates a reply and never emits undefined instructions', async () => {
+    let seen;
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: 'a'.repeat(43),
+      storage: connectedStorage(),
+      provider: fakeProvider({
+        async streamResponse(_t, opts) { seen = opts; return 'ok'; },
+      }),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const r = await raw(companion.address().port, {
+        headers: authHeader('a'.repeat(43)),
+        body: JSON.stringify({ messages: ['merhaba'], conversationId: 'batch-no-note-000000000001' }),
+      });
+      assert.equal(r.status, 200);
+      assert.deepEqual(JSON.parse(r.body), { reply: 'ok' });
+      assert.match(seen.instructions, /<availability_note><\/availability_note>/);
+      assert.doesNotMatch(seen.instructions, /undefined/);
     } finally { await companion.stop(); }
   });
 

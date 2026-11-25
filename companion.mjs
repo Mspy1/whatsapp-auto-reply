@@ -523,18 +523,19 @@ const REPLY_KEYS = new Set([
 export function validateReplyBody(value, limits = LIMITS) {
   if (!isObject(value)) return { ok: false };
   const keys = Object.keys(value);
-  if (keys.length < 2 || keys.length > REPLY_KEYS.size ||
-      !keys.includes('availability') ||
-      keys.some((key) => !REPLY_KEYS.has(key))) return { ok: false };
+  if (keys.length > REPLY_KEYS.size || keys.some((key) => !REPLY_KEYS.has(key))) return { ok: false };
   const hasMessage = Object.hasOwn(value, 'message');
   const hasMessages = Object.hasOwn(value, 'messages');
   if (hasMessage === hasMessages) return { ok: false }; // exactly one of them
-  const { availability } = value;
-  if (typeof availability !== 'string') return { ok: false };
-  const note = availability.trim();
-  const maxNote = limits.maxAvailabilityChars ?? MAX_AVAILABILITY_CHARS;
-  if (charCount(note) < 1 || charCount(note) > maxNote) return { ok: false };
-  // Old two-key bodies still normalize to exactly {message, availability}.
+  // Availability is optional. When supplied it stays 1-500 trimmed chars;
+  // when absent the internal default is an empty note (never `undefined`).
+  let note = '';
+  if (Object.hasOwn(value, 'availability')) {
+    if (typeof value.availability !== 'string') return { ok: false };
+    note = value.availability.trim();
+    const maxNote = limits.maxAvailabilityChars ?? MAX_AVAILABILITY_CHARS;
+    if (charCount(note) < 1 || charCount(note) > maxNote) return { ok: false };
+  }
   const out = { availability: note };
   if (hasMessage) {
     const { message } = value;
