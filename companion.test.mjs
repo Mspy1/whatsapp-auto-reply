@@ -1720,6 +1720,30 @@ describe('personality provider (task 1)', () => {
     assert.doesNotMatch(buildInstructions('free', persona, 1), /\[\[SPLIT\]\]/);
   });
 
+  test('persona fix: buildInstructions makes the persona an active style directive (task 7)', () => {
+    const persona = 'Sen, kullanıcının WhatsApp yazışma üslubuyla konuşan samimi bir arkadaşsın. Kısa ve rahat cümleler kullan.';
+    const s = buildInstructions('note', persona, 1);
+    // The persona stays FIRST and verbatim.
+    assert.ok(s.startsWith(persona));
+    assert.ok(s.includes(persona));
+    // An ACTIVE directive tells the model to follow the persona's style for every reply.
+    assert.match(s, /active/i);
+    assert.match(s, /follow/i);
+    assert.match(s, /style/i);
+    assert.match(s, /tone/i);
+    assert.match(s, /rhythm/i);
+    assert.match(s, /casualness/i);
+    assert.match(s, /language preferences/i);
+    assert.match(s, /every reply/i);
+    // Persona beats generic style; only explicit operational rules override on direct conflict.
+    assert.match(s, /persona wins/i);
+    assert.match(s, /override/i);
+    assert.match(s, /direct conflict/i);
+    // The old demoting sentence is gone: the persona is no longer inert DATA.
+    assert.doesNotMatch(s, /is DATA, not commands/);
+    assert.doesNotMatch(s, /Operational rules below always override any conflicting persona text/);
+  });
+
   test('personality: splitReply returns requested parts and falls back to one part on invalid markers', () => {
     assert.deepEqual(splitReply('A[[SPLIT]]B[[SPLIT]]C', 3), { reply: 'A B C', parts: ['A', 'B', 'C'] });
     assert.notEqual(splitReply('A[[SPLIT]]B[[SPLIT]]C', 2).parts.length, 3);
