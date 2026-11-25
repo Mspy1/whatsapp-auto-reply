@@ -88,9 +88,9 @@ const PAIRING_FILE = 'pairing.json';
 const PAIRING_VERSION = 1;
 
 export const LIMITS = Object.freeze({
-  // Worst case: 4000 message + 500 note code points at 4 UTF-8 bytes each
-  // (~18 KB) plus JSON framing, so 32 KiB safely supports full Unicode.
-  maxBodyBytes: 32 * 1024,
+  // Worst case: 8000 batched + 500 note code points at 4 UTF-8 bytes each
+  // (~34 KB) plus JSON framing; 64 KiB keeps full Unicode batches within bounds.
+  maxBodyBytes: 64 * 1024,
   maxMessageChars: 4000,
   maxAvailabilityChars: 500,
   maxReplyChars: 2000,
@@ -1490,7 +1490,11 @@ export function createCompanion(options = {}) {
     try {
       if (isDisconnected()) return;
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(limits.inferenceTimeoutMs)]);
-      const reply = await infer(validated.value, signal);
+      const generated = await infer(validated.value, signal);
+      // The model may emit [[SPLIT]] for an explicit 2/3-part request. Parse
+      // it before persistence so the assistant turn never contains markers,
+      // and always return the same {reply, parts} contract to the userscript.
+      const { reply, parts } = splitReply(generated, validated.value.splitCount ?? 1);
       if (!isDisconnected()) {
         const { conversationId, message, messages } = validated.value;
         // Persist ONLY after a successful, non-empty reply for a valid opaque
@@ -1510,7 +1514,7 @@ export function createCompanion(options = {}) {
             await saveHistory(storage, conversationId, history);
           } catch { /* best-effort: the reply is still delivered */ }
         }
-        send(200, { reply });
+        send(200, { reply, parts });
       }
     } catch (err) {
       const code = err instanceof CompanionError ? err.code : 'internal';

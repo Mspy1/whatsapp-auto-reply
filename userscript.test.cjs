@@ -365,7 +365,7 @@ function makeHarness(options = {}) {
   vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
   if (!api) throw new Error('no test hook');
   api.dom = adapter;
-  return { api, fixture, requests, modelRequests, gmValues, prompts, timers, number, jid, firstId };
+  return { api, fixture, requests, modelRequests, gmValues, prompts, timers, number, jid, firstId, sandbox };
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,9 +1557,10 @@ test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI 
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
   const inputs = panel.querySelectorAll('input');
-  assert.equal(inputs.length, 2, 'pairing-secret and batch-delay fields');
+  assert.equal(inputs.length, 3, 'pairing-secret, batch-delay and parts fields');
   assert.equal(inputs[0].type, 'password');
   assert.equal(inputs[1].type, 'number');
+  assert.equal(inputs[2].type, 'number');
   assert.equal(panel.querySelectorAll('select').length, 2, 'Model and Effort selects');
   assert.equal(nodesWithClass(panel, 'waar-preview').length, 0, 'no preview box');
   assert.equal(nodesWithClass(panel, 'waar-mode').length, 0, 'no mode buttons');
@@ -2797,4 +2798,484 @@ test('batch: panel exposes Delay (seconds) with 0-300 bounds and a Save settings
   trustedClick(save);
   assert.equal(h.api.state.batchDelaySeconds, 60, 'out-of-range values are rejected');
   assert.match(h.api.state.lastError, /batch-delay/);
+});
+
+// ---------------------------------------------------------------------------
+// Task 3: split delivery plus the audit regressions in the same send pipeline.
+// ---------------------------------------------------------------------------
+
+const GAP_MIN = 350;
+const GAP_MAX = 650;
+function gapTimers(timers) {
+  return timers.ids().filter((id) => timers.delayOf(id) >= GAP_MIN && timers.delayOf(id) <= GAP_MAX);
+}
+function completeParts(request, parts, status = 200) {
+  request.onload({
+    status,
+    responseText: JSON.stringify({ reply: parts.join(' '), parts }),
+  });
+}
+function armedSplitHarness(options = {}) {
+  const timers = options.timers || makeFakeTimers();
+  const h = makeHarness({
+    timers,
+    gmValues: options.gmValues || [['waar.splitCount', 3]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_SPLIT${armedSplitHarness.count++}`, 'selam'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  return { h, timers };
+}
+armedSplitHarness.count = 0;
+function watchSplitSend(h, events) {
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    assert.strictEqual(el, h.fixture.footerComposerEl, 'the same verified composer is reused');
+    assert.equal(h.fixture.composerText, '', 'composer must be empty before every part');
+    assert.equal(h.api.state.paused, false, 'recipient/context still verified');
+    events.push(`insert:${text}`);
+    return originalSet(el, text);
+  };
+  const originalClick = h.api.dom.clickElement;
+  h.api.dom.clickElement = (el) => {
+    assert.strictEqual(el, h.fixture.sendEl, 'the same captured Send control is clicked');
+    events.push(`click:${h.fixture.composerText}`);
+    originalClick(el);
+  };
+}
+
+test('split: three parts use one verified composer in order with fresh checks and a bounded gap', () => {
+  const { h, timers } = armedSplitHarness();
+  const events = [];
+  watchSplitSend(h, events);
+  completeParts(h.requests[0], ['Bir', 'İki', 'Üç']);
+
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir'], 'part 1 inserted, then clicked once');
+  assert.equal(gapTimers(timers).length, 1, 'one bounded inter-part wait');
+  assert.equal(timers.fire(gapTimers(timers)[0]), true);
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir', 'insert:İki', 'click:İki']);
+  assert.equal(gapTimers(timers).length, 1);
+  assert.equal(timers.fire(gapTimers(timers)[0]), true);
+  assert.deepEqual(events, [
+    'insert:Bir', 'click:Bir', 'insert:İki', 'click:İki', 'insert:Üç', 'click:Üç',
+  ]);
+  assert.equal(h.fixture.sendClicks, 3);
+  assert.equal(h.fixture.clickedSendEl, h.fixture.sendEl);
+  assert.equal(h.api.state.pending, null);
+  assert.equal(timers.ids().length, 0, 'no timer survives the last part');
+});
+
+test('split: a chat switch after part 1 cancels parts 2 and 3 and leaves no draft', () => {
+  const { h, timers } = armedSplitHarness();
+  const events = [];
+  watchSplitSend(h, events);
+  completeParts(h.requests[0], ['Bir', 'İki', 'Üç']);
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir']);
+
+  h.fixture.chatRowKey = 'chat-row-B';
+  h.fixture.headerEl = { id: 'header-B' };
+  h.api.detectTransition();
+
+  assert.equal(h.api.state.pending, null);
+  assert.match(h.api.state.lastCancelReason, /navigation|recipient/i);
+  assert.equal(h.fixture.composerText, '', 'no orphan draft');
+  assert.equal(timers.ids().length, 0, 'the pending inter-part timer was cancelled');
+  assert.equal(timers.fire(gapTimers(timers)[0] || -1), false);
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir'], 'parts 2 and 3 never sent');
+});
+
+test('split: typing during the inter-part wait cancels the remaining parts', () => {
+  const { h, timers } = armedSplitHarness({ gmValues: [['waar.splitCount', 2]] });
+  const events = [];
+  watchSplitSend(h, events);
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  assert.equal(gapTimers(timers).length, 1);
+
+  h.fixture.composerText = 'ben yazıyorum';
+  h.api.notifyComposerActivity('ben yazıyorum');
+
+  assert.equal(h.api.state.pending, null);
+  assert.equal(h.fixture.sendClicks, 1);
+  assert.equal(h.fixture.composerText, 'ben yazıyorum', 'the user\'s own text is never cleared');
+  assert.equal(timers.ids().length, 0);
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir']);
+});
+
+test('split: duplicate Send clicks are impossible per part; timeout clears the draft and resets the Send deadline', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.autoSendControl = false;
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_DUP`, 'selam'));
+  h.api.scan();
+  completeParts(h.requests[0], ['Selam!']);
+  h.fixture.sendControl = h.fixture.sendEl;
+  const originalClick = h.api.dom.clickElement;
+  h.api.dom.clickElement = (el) => {
+    if (h.fixture.footerWatch) h.fixture.footerWatch(); // re-entrant attempt before the click
+    originalClick(el);
+  };
+  finishWait(h);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1, 'one click per part even with re-entrant attempts');
+  assert.equal(h.api.state.pending, null);
+
+  const timed = makeHarness();
+  configure(timed);
+  timed.api.enable();
+  armFreshness(timed);
+  timed.fixture.autoSendControl = false;
+  timed.fixture.rows.push(freshRow(timed.jid, `false_${timed.jid}_TIME`, 'selam'));
+  timed.api.scan();
+  completeParts(timed.requests[0], ['Selam!']);
+  timed.api.state.sendWaitDeadline = Date.now() - 1;
+  finishWait(timed);
+  assert.equal(timed.fixture.sendClicks, 0);
+  assert.equal(timed.fixture.composerText, '');
+  assert.equal(timed.api.state.sendWaitDeadline, 0, 'stale deadline is reset on cancel');
+  assert.equal(timed.api.state.lastError, 'send-control-not-available');
+  assert.match(timed.fixture.statuses[timed.fixture.statuses.length - 1].error, /No unique Send button/);
+
+  // Regression: the cancelled Send wait must not abort the NEXT reply.
+  timed.fixture.rows.push(freshRow(timed.jid, `false_${timed.jid}_TIME2`, 'tekrar'));
+  timed.api.scan();
+  assert.equal(timed.requests.length, 2, 'the next batch still generates');
+  completeParts(timed.requests[1], ['Tekrar merhaba']);
+  timed.fixture.sendControl = timed.fixture.sendEl;
+  finishWait(timed);
+  assert.equal(timed.fixture.sendClicks, 1);
+  assert.equal(timed.fixture.composerText, '', 'the second reply was consumed by Send');
+});
+
+test('split: a late input event with our exact inserted text does not cancel the send', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.asyncCommit = true;
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_LATE`, 'selam'));
+  h.api.scan();
+  completeParts(h.requests[0], ['Gecikmeli cevap']);
+  assert.notEqual(h.api.state.pending, null);
+  h.api.notifyComposerActivity('Gecikmeli cevap'); // async Lexical input after programmaticInsert cleared
+  assert.notEqual(h.api.state.pending, null, 'own exact draft is not user typing');
+  h.fixture.commitDraft();
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+  assert.equal(h.api.state.pending, null);
+});
+
+test('split: whitespace/newlines in parts are normalized before insertion', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_NL`, 'selam'));
+  h.api.scan();
+  const inserted = [];
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => { inserted.push(text); return originalSet(el, text); };
+  completeParts(h.requests[0], ['Bir\nİki']);
+  finishWait(h);
+  assert.deepEqual(inserted, ['Bir İki']);
+  assert.equal(h.fixture.sendClicks, 1);
+});
+
+test('split: a doubled own draft is cleaned up and reported without a Send click', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_DBL`, 'selam'));
+  h.api.scan();
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => originalSet(el, text + text);
+  completeParts(h.requests[0], ['Selam!']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 0);
+  assert.equal(h.fixture.composerText, '', 'exact duplication of our own draft is removed');
+  const status = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.match(`${status.error} ${status.cancelReason}`, /draft/i);
+});
+
+test('split: an epoch change during Send wait clears the exact own draft', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.autoSendControl = false;
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_EPOCH`, 'selam'));
+  h.api.scan();
+  completeParts(h.requests[0], ['Sahibinden']);
+  h.api.state.epoch += 1; // external cancellation without going through cancelPending
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 0);
+  assert.equal(h.fixture.composerText, '');
+});
+
+test('split: declined insertion (preventDefault) never hands ownership to the wait path', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.addRow(`false_${h.jid}_DECL`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  h.composer.addEventListener('beforeinput', (event) => event.preventDefault());
+  completeParts(h.requests[0], ['Yazılmamalı']);
+  assert.equal(h.composer.textContent, '');
+  assert.equal(h.api.state.lastError, 'draft-insertion-failed');
+  assert.equal(h.list.querySelectorAll('button').length, 0);
+});
+
+test('split: a swallowed Send click is bounded, reported and never retried', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_SWALLOW`, 'selam'));
+  h.api.scan();
+  h.api.dom.clickElement = () => { /* the page swallowed the click */ };
+  const inserted = [];
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => { inserted.push(text); return originalSet(el, text); };
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  assert.deepEqual(inserted, ['Bir']);
+  assert.equal(gapTimers(timers).length, 0, 'part 2 is not inserted before confirmation');
+  h.api.state.sendConfirmDeadline = Date.now() - 1;
+  const confirm = timers.ids().filter((id) => timers.delayOf(id) < GAP_MIN);
+  assert.equal(confirm.length >= 1, true);
+  while (timers.ids().filter((id) => timers.delayOf(id) < GAP_MIN).length) {
+    timers.fire(timers.ids().find((id) => timers.delayOf(id) < GAP_MIN));
+  }
+  assert.equal(inserted.filter((text) => text === 'Bir').length, 1, 'part 1 is not retried');
+  assert.equal(inserted.includes('İki'), false, 'part 2 is never inserted');
+  assert.equal(h.fixture.composerText, '');
+  assert.equal(h.api.state.pending, null);
+  assert.match(h.api.state.lastError, /send-not-confirmed/);
+});
+
+test('split: panel exposes Parts (1-3), saves it, and rejects out-of-range values', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const label = panel.querySelectorAll('label').find((l) => String(l.textContent).includes('Parts (1–3)'));
+  assert.ok(label, 'the parts label exists next to the delay field');
+  const input = label.querySelectorAll('input')[0];
+  assert.ok(input);
+  assert.equal(input.type, 'number');
+  assert.equal(input.getAttribute('min'), '1');
+  assert.equal(input.getAttribute('max'), '3');
+  const save = panel.querySelectorAll('button').find((b) => b.textContent === 'Save settings');
+  assert.ok(save);
+  input.value = '3';
+  trustedClick(save);
+  assert.equal(h.gmValues.get('waar.splitCount'), 3);
+  assert.equal(h.api.state.splitCount, 3);
+  input.value = '4';
+  trustedClick(save);
+  assert.equal(h.api.state.splitCount, 3, 'invalid counts are rejected');
+  assert.match(h.api.state.lastError, /split-count/);
+});
+
+test('split: splitCount reaches /reply only when explicitly set above one', () => {
+  const plain = makeHarness({ crypto: { randomUUID: () => TEST_UUID } });
+  configure(plain);
+  plain.api.enable();
+  armFreshness(plain);
+  plain.fixture.rows.push(freshRow(plain.jid, `false_${plain.jid}_PLAIN`, 'naber?'));
+  plain.api.scan();
+  assert.equal(Object.hasOwn(payloadOf(plain), 'splitCount'), false, 'default 1 stays off the wire');
+
+  const split = makeHarness({
+    gmValues: [['waar.splitCount', 2]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(split);
+  split.api.enable();
+  armFreshness(split);
+  split.fixture.rows.push(freshRow(split.jid, `false_${split.jid}_PAYLOAD`, 'naber?'));
+  split.api.scan();
+  const payload = payloadOf(split);
+  assert.equal(payload.splitCount, 2);
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'availability', 'conversationId', 'message', 'splitCount',
+  ]);
+  for (const key of ['jid', 'name', 'phone', 'selectedKey']) {
+    assert.equal(Object.hasOwn(payload, key), false);
+  }
+});
+
+test('split: Test Mesajı Yolla uses the same split sender and is removed after the last part', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.splitCount', 2]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  trustedClick(testButton(h));
+  assert.equal(payloadOf(h).splitCount, 2, 'the self-test uses the configured split count');
+  const inserted = [];
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    inserted.push(text);
+    h.makeSendControl();
+    return originalSet(el, text);
+  };
+  h.api.dom.clickElement = (el) => {
+    el.click(); // real WhatsApp clears the composer and resets Send after a send
+    h.composer.textContent = '';
+    h.footer.querySelectorAll('button').forEach((b) => h.footer.removeChild(b));
+  };
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  assert.deepEqual(inserted, ['Bir']);
+  assert.equal(gapTimers(timers).length, 1);
+  assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 1, 'row stays until all parts are sent');
+  timers.fire(gapTimers(timers)[0]);
+  assert.deepEqual(inserted, ['Bir', 'İki']);
+  assert.equal(h.api.state.pending, null);
+  assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 0);
+  assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /Test message sent/);
+});
+
+test('split: self-test does nothing while disabled, batching, typing or drafting', () => {
+  const blocked = makeBrowserHarness({
+    timers: makeFakeTimers(), header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60]],
+  });
+  configure(blocked);
+  assert.equal(blocked.api.enable(), true);
+  blocked.api.state.baselineAt = Date.now() - 120000;
+  blocked.addRow(`false_${blocked.jid}_BATCHTEST`, 'selam', { timeISO: isoAgo(60000) });
+  blocked.api.scan();
+  assert.ok(blocked.api.state.batch);
+  trustedClick(testButton(blocked));
+  assert.equal(blocked.requests.length, 0, 'an active batch blocks the self-test');
+  assert.equal(blocked.list.querySelectorAll('[data-waar-test-row="true"]').length, 0);
+  assert.match(blocked.body.querySelectorAll('.waar-status')[0].textContent, /blocked|Enable first/i);
+
+  for (const block of ['typing', 'draft']) {
+    const h = makeBrowserHarness({ header: 'Ali Veli' });
+    configure(h);
+    h.api.enable();
+    if (block === 'typing') h.api.notifyComposerActivity('ben yazıyorum');
+    else h.composer.textContent = 'draft';
+    trustedClick(testButton(h));
+    assert.equal(h.requests.length, 0, `${block} blocks the self-test`);
+    assert.equal(h.list.querySelectorAll('[data-waar-test-row="true"]').length, 0);
+  }
+});
+
+test('split: a batch token does not invalidate an in-flight generation (stale-token wedge)', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({
+    timers,
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_WEDGE1`, 'bir'));
+  h.api.scan();
+  timers.fire(timers.ids().find((id) => timers.delayOf(id) === 60000));
+  assert.equal(h.requests.length, 1, 'batch 1 generated');
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_WEDGE2`, 'iki'));
+  h.api.scan(); // batch 2 opens before the first response
+  assert.ok(h.api.state.batch);
+  completeParts(h.requests[0], ['Bir cevap']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1, 'batch 2 did not strand the first generation');
+  assert.equal(h.api.state.pending, null);
+
+  timers.fire(timers.ids().find((id) => timers.delayOf(id) === 60000));
+  assert.equal(h.requests.length, 2, 'batch 2 still generates');
+  completeParts(h.requests[1], ['İki cevap']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 2);
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_WEDGE3`, 'üç'));
+  h.api.scan();
+  timers.fire(timers.ids().find((id) => timers.delayOf(id) === 60000));
+  assert.equal(h.requests.length, 3, 'a third batch is not wedged');
+  completeParts(h.requests[2], ['Üç cevap']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 3);
+});
+
+test('split: flushBatch respects MAX_QUEUE and reports overflow', () => {
+  const h = makeHarness({
+    timers: makeFakeTimers(),
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  h.api.enable();
+  assert.equal(h.api.enqueueMessage('bir', h.api.state.conversationId), true);
+  assert.ok(h.api.state.batch);
+  for (let i = 0; i < 20; i += 1) h.api.state.queue.push('queued-' + i);
+  assert.equal(h.api.flushBatch(h.api.state.batch.token), false);
+  assert.equal(h.api.state.batch, null);
+  assert.equal(h.api.state.queueOverflow, true);
+  assert.match(h.api.state.lastError, /queue-full/);
+  assert.equal(h.api.state.queue.length, 20, 'the overflowing batch was not appended');
+});
+
+test('split: a transport failure re-queues the dequeued message for a later scan', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const realGM = h.sandbox.GM_xmlhttpRequest;
+  h.sandbox.GM_xmlhttpRequest = () => { throw new Error('blocked'); };
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_GMFAIL`, 'selam'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.api.state.queue.length, 1, 'the dequeued message is restored');
+  assert.equal(h.api.state.lastError, 'companion-unavailable');
+
+  h.sandbox.GM_xmlhttpRequest = realGM;
+  h.api.scan(); // later scan pumps the restored queue
+  assert.equal(h.requests.length, 1);
+  completeParts(h.requests[0], ['Yeniden cevap']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+});
+
+test('split: a transient sidebar problem keeps the live batch but still blocks sending', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({
+    timers, gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_SIDEBAR`, 'selam'));
+  h.api.scan();
+  assert.ok(h.api.state.batch);
+
+  h.fixture.sidebarTitleProblem = 'chat-list-row-missing'; // virtualization hides the row
+  h.api.detectTransition();
+  h.api.scan();
+  assert.ok(h.api.state.batch, 'virtualization does not discard the buffer');
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.api.resolveIdentity().ok, false, 'send checks still fail closed while the row is missing');
+
+  h.fixture.sidebarTitleProblem = '';
+  timers.fire(timers.ids().find((id) => timers.delayOf(id) === 60000));
+  assert.equal(h.requests.length, 1);
+  completeParts(h.requests[0], ['Cevap']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
 });

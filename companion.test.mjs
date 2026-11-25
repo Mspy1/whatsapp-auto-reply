@@ -706,7 +706,7 @@ describe('companion HTTP protocol', () => {
       assert.equal(companion.address().address, '127.0.0.1');
       const r = await raw(port, { headers: authHeader('p'.repeat(43)), body: JSON.stringify({ message: 'hey', availability: 'In a meeting until 3' }) });
       assert.equal(r.status, 200);
-      assert.deepEqual(JSON.parse(r.body), { reply: 'reply text' });
+      assert.deepEqual(JSON.parse(r.body), { reply: 'reply text', parts: ['reply text'] });
       assert.equal(r.headers['access-control-allow-origin'], undefined);
       assert.equal(r.headers['cache-control'], 'no-store');
     } finally { await stop(); }
@@ -1890,7 +1890,7 @@ describe('batch reply protocol (task 2)', () => {
         body: JSON.stringify({ messages: ['merhaba'], conversationId: 'batch-no-note-000000000001' }),
       });
       assert.equal(r.status, 200);
-      assert.deepEqual(JSON.parse(r.body), { reply: 'ok' });
+      assert.deepEqual(JSON.parse(r.body), { reply: 'ok', parts: ['ok'] });
       assert.match(seen.instructions, /<availability_note><\/availability_note>/);
       assert.doesNotMatch(seen.instructions, /undefined/);
     } finally { await companion.stop(); }
@@ -1948,6 +1948,87 @@ describe('batch reply protocol (task 2)', () => {
       assert.match(fallbackInstructions, /warm, concise and natural/);
       assert.equal(unwritable.map.has(path.join(SEED_DIR_B, PERSONALITY_FILE)), false);
     } finally { await second.stop(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 3: every successful /reply returns {reply, parts}; markers never persist.
+// ---------------------------------------------------------------------------
+describe('split reply delivery (task 3)', () => {
+  const SECRET = 'S'.repeat(43);
+  const SPLIT_CID = 'split-history-000000000001';
+
+  async function withCompanion(streamText, overrides = {}) {
+    let seen;
+    const storage = connectedStorage();
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: SECRET,
+      storage,
+      provider: fakeProvider({
+        async streamResponse(_token, opts) { seen = opts; return streamText; },
+      }),
+      log: () => {},
+      ...overrides,
+    });
+    await companion.start();
+    return {
+      companion,
+      storage,
+      seen: () => seen,
+      post: (body) => raw(companion.address().port, { headers: authHeader(SECRET), body: JSON.stringify(body) }),
+    };
+  }
+
+  test('split: splitCount=3 returns exactly three parts and stores the marker-free reply', async () => {
+    const h = await withCompanion('Bir[[SPLIT]]İki[[SPLIT]]Üç');
+    try {
+      const r = await h.post({ message: 'naber', availability: 'müsait', splitCount: 3, conversationId: SPLIT_CID });
+      assert.equal(r.status, 200);
+      const out = JSON.parse(r.body);
+      assert.deepEqual(out, { reply: 'Bir İki Üç', parts: ['Bir', 'İki', 'Üç'] });
+      assert.ok(out.parts.length >= 1 && out.parts.length <= 3);
+      assert.ok(out.parts.every((p) => charLength(p) <= 500));
+      assert.match(h.seen().instructions, /\[\[SPLIT\]\]/);
+      assert.doesNotMatch(r.body, /\[\[SPLIT\]\]/);
+      const turns = (await h.storage.get(historyFileName(SPLIT_CID))).turns;
+      assert.deepEqual(turns[turns.length - 1], { role: 'assistant', content: 'Bir İki Üç' });
+      assert.doesNotMatch(JSON.stringify(turns), /\[\[SPLIT\]\]/);
+    } finally { await h.companion.stop(); }
+  });
+
+  test('split: a wrong marker count falls back to one part with markers removed', async () => {
+    const h = await withCompanion('Bir[[SPLIT]]İki');
+    try {
+      const r = await h.post({ message: 'naber', availability: 'müsait', splitCount: 3 });
+      assert.equal(r.status, 200);
+      assert.deepEqual(JSON.parse(r.body), { reply: 'Bir İki', parts: ['Bir İki'] });
+      assert.doesNotMatch(r.body, /\[\[SPLIT\]\]/);
+    } finally { await h.companion.stop(); }
+  });
+
+  test('split: splitCount=1 sends no marker instruction and returns one part', async () => {
+    const h = await withCompanion('Solo[[SPLIT]]Extra');
+    try {
+      const r = await h.post({ message: 'naber', availability: 'müsait', splitCount: 1 });
+      assert.equal(r.status, 200);
+      assert.deepEqual(JSON.parse(r.body), { reply: 'Solo Extra', parts: ['Solo Extra'] });
+      assert.doesNotMatch(h.seen().instructions, /\[\[SPLIT\]\]/);
+    } finally { await h.companion.stop(); }
+  });
+
+  test('split: a full Unicode batch above 32 KiB is accepted by /reply', async () => {
+    const messages = Array.from({ length: 8 }, () => '🙂'.repeat(1000)); // 8000 code points
+    const availability = '⏰'.repeat(500);
+    const bytes = Buffer.byteLength(JSON.stringify({ messages, availability }));
+    assert.ok(bytes > 32 * 1024, `fixture ${bytes} exceeds the old cap`);
+    assert.ok(LIMITS.maxBodyBytes >= 64 * 1024);
+    const h = await withCompanion('Tamam');
+    try {
+      const r = await h.post({ messages, availability });
+      assert.equal(r.status, 200);
+      assert.deepEqual(JSON.parse(r.body), { reply: 'Tamam', parts: ['Tamam'] });
+    } finally { await h.companion.stop(); }
   });
 });
 

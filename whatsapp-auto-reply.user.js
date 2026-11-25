@@ -95,8 +95,16 @@
   var PROVIDER_KEY = 'waar.provider';
   var CONVERSATION_IDS_KEY = 'waar.conversationIds';
   var BATCH_DELAY_KEY = 'waar.batchDelaySeconds';
+  var SPLIT_COUNT_KEY = 'waar.splitCount';
   var DEFAULT_BATCH_DELAY = 0;
   var MAX_BATCH_DELAY = 300;
+  var DEFAULT_SPLIT_COUNT = 1;
+  var MAX_SPLIT_COUNT = 3;
+  // Bounded, non-blind pause between parts; each part is re-verified after it.
+  var PART_GAP_MIN_MS = 350;
+  var PART_GAP_MAX_MS = 650;
+  var SEND_CONFIRM_TIMEOUT_MS = 1200;
+  var SEND_CONFIRM_TICK_MS = 100;
   // Exactly the opaque ID shapes accepted by the companion's /reply contract.
   var UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   var BASE64URL_ID = /^[A-Za-z0-9_-]{16,128}$/;
@@ -131,12 +139,15 @@
     'paused': 'Auto-reply is disabled. Press F8 or Enable to start.',
     'availability-note-not-set': 'The availability note is not configured.',
     'batch-delay-out-of-range': 'Delay must be a whole number of seconds between 0 and 300.',
+    'split-count-out-of-range': 'Parts must be a whole number between 1 and 3.',
     'pairing-secret-not-set': 'Set the companion pairing secret first.',
     'user-typing': 'You are typing or composing; the reply was cancelled.',
     'draft-in-composer': 'There is a draft in the composer; nothing was sent.',
     'send-control-not-available': 'No unique Send button appeared; the draft was cleared and nothing was sent.',
     'draft-or-attachment-present': 'A draft or attachment is already present; nothing was sent.',
     'draft-insertion-failed': 'The reply could not be typed into the verified composer; nothing was sent.',
+    'draft-clearing-failed': 'An unexpected draft remains in the composer; discard it manually before retrying.',
+    'send-not-confirmed': 'The Send click was not confirmed; the draft was cleared and nothing was retried.',
     'companion-unauthorized': 'The local companion rejected the pairing secret. Check the pairing secret in the controls. Response details are not shown.',
     'companion-unavailable': 'The local companion is not ready or is signed out. Check the companion app. Response details are not shown.',
     'companion-error': 'The local companion returned an error. Response details are not shown.',
@@ -231,6 +242,12 @@
     if (!Number.isInteger(value) || value < 0 || value > MAX_BATCH_DELAY) return DEFAULT_BATCH_DELAY;
     return value;
   }
+  // Whole parts only; corrupt GM values fall back to a single message.
+  function readSplitCount() {
+    var value = Number(gmGet(SPLIT_COUNT_KEY, DEFAULT_SPLIT_COUNT));
+    if (!Number.isInteger(value) || value < 1 || value > MAX_SPLIT_COUNT) return DEFAULT_SPLIT_COUNT;
+    return value;
+  }
   function reasonText(code) { return REASON_TEXT[code] || String(code || ''); }
   function makeBeforeInput(inputType, data) {
     var init = { bubbles: true, cancelable: true, inputType: inputType, data: data };
@@ -261,6 +278,8 @@
     provider: String(gmGet(PROVIDER_KEY, '') || ''),
     conversationId: '', // opaque, local-only binding; never rendered or sent raw
     batchDelaySeconds: readBatchDelay(),
+    splitCount: readSplitCount(),
+    batchCounter: 0, // separate from generation `epoch`: a window never strands a reply
     batch: null, // {token, conversationId, texts, timer}: one fixed window
     modelMeta: {},
     modelsUnavailable: false,
@@ -274,8 +293,11 @@
     gapSeen: new Set(),
     queue: [],
     queueOverflow: false,
-    epoch: 0,
+    epoch: 0, // generation/send cancellation only (never reused by batch windows)
     pending: null,
+    sendWaitDeadline: 0,
+    sendConfirmDeadline: 0,
+    sendConfirmTimer: null,
     userTyping: false,
     composing: false,
     programmaticInsert: false,
@@ -684,9 +706,10 @@
       var event = makeBeforeInput('insertText', value);
       if (!event) return false;
       el.dispatchEvent(event);
-      // Lexical preventDefault()s and commits asynchronously. Acceptance is
-      // proven by dispatching to the exact active editable, not by an
-      // immediate textContent read; waitForDraftText verifies the exact text.
+      // Lexical may reject the insertion with preventDefault(); in that case
+      // ownership must NOT be handed to the async wait path. Acceptance is
+      // otherwise proven later by waitForDraftText's exact text check.
+      if (event.defaultPrevented) return false;
       return true;
     },
     clickElement: function (el) { if (el && el.click) el.click(); },
@@ -1054,9 +1077,22 @@
     trimProcessed();
   }
   function stopTimer() {
-    if (state.pending && state.pending.timer) {
-      try { clearTimeout(state.pending.timer); } catch (e) { /* noop */ }
+    var pending = state.pending;
+    if (pending) {
+      ['timer', 'draftTimer', 'sendTimer', 'partTimer'].forEach(function (key) {
+        if (pending[key]) {
+          try { clearTimeout(pending[key]); } catch (e) { /* noop */ }
+          pending[key] = null;
+        }
+      });
     }
+    if (state.sendConfirmTimer) {
+      try { clearTimeout(state.sendConfirmTimer); } catch (e) { /* noop */ }
+      state.sendConfirmTimer = null;
+    }
+    // A stale deadline would abort the NEXT reply's first draft attempt.
+    state.sendWaitDeadline = 0;
+    state.sendConfirmDeadline = 0;
   }
 
   // -------------------------------------------------------------------------
@@ -1164,7 +1200,8 @@
     state.testFreshIds.clear();
   }
   function sendTestMessage() {
-    if (state.paused || !state.selectedKey || !state.selectedName || !verifyContext().ok) {
+    if (state.paused || !state.selectedKey || !state.selectedName ||
+        state.batch || inferenceBlockReason() || !verifyContext().ok) {
       state.testStatus = 'Enable first';
       render();
       return false;
@@ -1212,9 +1249,14 @@
   function cancelPending(reason) {
     state.epoch += 1;
     discardBatch();
-    removeTestRow('');
+    removeTestRow(state.testRowId ? 'Test message cancelled' : '');
     var pending = state.pending;
-    stopTimer(); // clear the request timeout while the timer is still reachable
+    // Clear only the exact draft we inserted, even if cancellation came from
+    // an external epoch/recipient/typing change while a part was pending.
+    if (pending && pending.draftEditable && typeof pending.ownDraft === 'string') {
+      clearOwnDraft(pending.draftEditable, pending.ownDraft);
+    }
+    stopTimer(); // clear every timer while the pending object is still reachable
     state.pending = null;
     state.queue.length = 0;
     state.queueOverflow = false;
@@ -1263,6 +1305,7 @@
     state.baselineIds = rows.map(function (r) { return r.id; });
     state.anchor = tail(state.baselineIds);
     state.processed = new Set(state.baselineIds);
+    state.gapSeen.clear();
     rebaselineTime();
     // Enabling is the whole arming step: the verified contact immediately
     // receives automatically generated replies. No preview or second gesture.
@@ -1293,6 +1336,7 @@
     state.baselineIds = [];
     state.anchor = [];
     state.processed = new Set();
+    state.gapSeen.clear();
     state.lastError = '';
     state.lastBlocked = '';
     render();
@@ -1317,6 +1361,21 @@
     gmSet(BATCH_DELAY_KEY, seconds);
     discardBatch();
     state.batchDelaySeconds = seconds;
+    state.lastError = '';
+    render();
+    return true;
+  }
+
+  function setSplitCount(value) {
+    var parts = Number(value);
+    if (!Number.isInteger(parts) || parts < 1 || parts > MAX_SPLIT_COUNT) {
+      state.lastError = 'split-count-out-of-range';
+      render();
+      return false;
+    }
+    gmSet(SPLIT_COUNT_KEY, parts);
+    cancelPending('split-count-changed');
+    state.splitCount = parts;
     state.lastError = '';
     render();
     return true;
@@ -1447,6 +1506,8 @@
     var payload = { availability: state.availability };
     if (Array.isArray(message)) payload.messages = message.slice(0, MAX_QUEUE);
     else payload.message = message;
+    // Default (1) stays off the wire; 2/3 ask the companion for that many parts.
+    if (state.splitCount > DEFAULT_SPLIT_COUNT) payload.splitCount = state.splitCount;
     if (!state.modelsUnavailable) {
       if (state.model) {
         payload.model = state.model;
@@ -1478,6 +1539,12 @@
 
   function notifyComposerActivity(value) {
     if (state.programmaticInsert) return;
+    // An async Lexical commit can emit `input` AFTER programmaticInsert is
+    // cleared. Ignore only the exact text of our active pending draft; any
+    // other input is still real user typing and cancels immediately.
+    var text = (typeof value === 'string') ? value.trim() : '';
+    var own = state.pending && state.pending.ownDraft;
+    if (own && (text === own || text === String(own) + String(own))) { render(); return; }
     state.userTyping = (typeof value === 'string') ? value.trim().length > 0 : !!value;
     if (state.userTyping && (state.pending || state.batch)) cancelPending('user-typing');
     else render();
@@ -1509,6 +1576,9 @@
     // Node identity is still checked for root/header/composer. The sidebar is
     // bound by unique exact title, never by list position: a new message that
     // reorders rows must not look like a chat switch and pause auto-reply.
+    // A missing sidebar row is a virtualization artifact; ambiguity is a real
+    // identity failure and still fails closed even when other evidence is stable.
+    if (sidebarProblem === 'chat-list-row-missing' && stableIdentityUnchanged()) return;
     if (!api.dom.isSameNode(api.dom.getMainRoot(), state.capturedRoot) ||
         !api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader) ||
         headerAttrs() !== state.capturedHeaderAttrs ||
@@ -1522,6 +1592,17 @@
 
   function sameRecipient(identity) {
     return !!state.selectedKey && identityKey(identity) === state.selectedKey;
+  }
+
+  // A sidebar title can disappear briefly while WhatsApp virtualizes rows.
+  // Only a change in stable identity evidence means the user switched chats;
+  // an ambiguous/missing title alone must not discard a live buffer or reply.
+  function stableIdentityUnchanged() {
+    return api.dom.isSameNode(api.dom.getMainRoot(), state.capturedRoot) &&
+      api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader) &&
+      headerAttrs() === state.capturedHeaderAttrs &&
+      api.dom.isSameNode(api.dom.getComposer(), state.capturedComposer) &&
+      api.dom.getPaneKey() === state.selectedPaneKey;
   }
 
   function verifyContext() {
@@ -1586,14 +1667,18 @@
     finishPending(reason);
   }
 
-  function clearOwnDraft(editable, reply) {
+  function clearOwnDraft(editable, reply, allowDouble) {
     if (!editable) return true;
     var wasProgrammatic = state.programmaticInsert;
     state.programmaticInsert = true;
     try {
       if (!api.dom.isSameNode(api.dom.getFooterComposer(), editable)) return false;
       var text = api.dom.getElementText(editable);
-      if (text !== reply) return false; // only clear an exact, confirmed own draft
+      // Only our exact text, or its exact duplication from a Lexical-style
+      // double insert, may be removed. Anything else belongs to the user.
+      var candidates = [reply];
+      if (allowDouble) candidates.push(String(reply) + String(reply));
+      if (candidates.indexOf(text) === -1) return false;
       var cleared = false;
       for (var attempt = 0; attempt < 3 && !cleared; attempt++) {
         try {
@@ -1620,7 +1705,28 @@
     }
   }
 
-  function waitForDraftText(token, editable, reply) {
+  function normalizePartText(value) {
+    // One WhatsApp bubble is one line: newlines/duplicate whitespace from the
+    // model cannot be compared reliably against contenteditable textContent.
+    return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  }
+
+  function parseReplyParts(value, fallbackText) {
+    var source = Array.isArray(value) ? value
+      : (value && Array.isArray(value.parts) ? value.parts : []);
+    var parts = [];
+    for (var i = 0; i < source.length && parts.length < MAX_SPLIT_COUNT; i += 1) {
+      var part = normalizePartText(source[i]);
+      if (part) parts.push(part);
+    }
+    if (!parts.length) {
+      var single = normalizePartText(fallbackText);
+      if (single) parts.push(single);
+    }
+    return parts;
+  }
+
+  function waitForDraftText(token, editable, reply, onSent) {
     var deadline = Date.now() + 2000;
     var unwatch = null;
     function cleanup() {
@@ -1641,13 +1747,17 @@
         return;
       }
       var text = api.dom.getElementText(editable);
-      if (text === reply) { cleanup(); waitForSendControl(token, editable, reply); return; }
+      if (text === reply) { cleanup(); waitForSendControl(token, editable, reply, onSent); return; }
       if (text && text !== reply) { // doubled or different value -> never send
+        var doubled = text === String(reply) + String(reply);
+        var cleared = clearOwnDraft(editable, reply, doubled);
+        if (!cleared) state.lastError = 'draft-clearing-failed';
         cleanup();
-        cancelPending('draft-text-changed');
+        cancelPending(cleared ? 'draft-text-changed' : 'draft-clearing-failed');
         return;
       }
       if (Date.now() >= (state.sendWaitDeadline || deadline)) {
+        clearOwnDraft(editable, reply);
         cleanup();
         cancelPending('draft-insertion-failed');
         return;
@@ -1665,7 +1775,69 @@
     attempt();
   }
 
-  function waitForSendControl(token, editable, reply) {
+  // After a click there must be evidence the composer was consumed before the
+  // next part is inserted. No blind retry: on failure we clear only our exact
+  // draft, report it, and stop the sequence.
+  function confirmSend(token, editable, reply, done) {
+    if (!state.pending) return;
+    state.sendConfirmDeadline = Date.now() + SEND_CONFIRM_TIMEOUT_MS;
+    function attempt() {
+      if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+      state.sendConfirmTimer = null;
+      if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) {
+        state.sendConfirmDeadline = 0;
+        done();
+        return;
+      }
+      if (Date.now() >= state.sendConfirmDeadline) {
+        clearOwnDraft(editable, reply);
+        state.lastError = 'send-not-confirmed';
+        cancelPending('send-not-confirmed');
+        return;
+      }
+      state.sendConfirmTimer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
+    }
+    attempt();
+  }
+
+  // Single-part sends finish immediately (legacy behaviour) but still get a
+  // bounded post-click check: an unconsumed exact draft is cleared and reported.
+  function monitorSentDraft(token, editable, reply) {
+    state.sendConfirmDeadline = Date.now() + SEND_CONFIRM_TIMEOUT_MS;
+    function attempt() {
+      state.sendConfirmTimer = null;
+      if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) {
+        state.sendConfirmDeadline = 0;
+        return;
+      }
+      if (Date.now() >= state.sendConfirmDeadline) {
+        clearOwnDraft(editable, reply);
+        state.lastError = 'send-not-confirmed';
+        state.sendConfirmDeadline = 0;
+        render();
+        return;
+      }
+      state.sendConfirmTimer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
+    }
+    attempt();
+  }
+
+  function afterPartSent(token, parts, index, editable, reply) {
+    if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+    var pending = state.pending;
+    pending.ownDraft = '';
+    pending.draftEditable = null;
+    if (index + 1 >= parts.length) {
+      removeTestRow('Test message sent');
+      finishPending('');
+      return;
+    }
+    // Do not insert the next part until this click is confirmed by an empty
+    // composer / consumed Send control. No blind retry on failure.
+    confirmSend(token, editable, reply, function () { sendPart(token, parts, index + 1); });
+  }
+
+  function waitForSendControl(token, editable, reply, onSent) {
     var deadline = Date.now() + 2000;
     var unwatch = null;
     state.sendWaitDeadline = deadline;
@@ -1679,23 +1851,35 @@
       state.sendWaitDeadline = 0;
     }
     function attempt() {
-      if (token !== state.epoch || !state.pending || state.pending.token !== token) { cleanup(); return; }
+      if (token !== state.epoch || !state.pending || state.pending.token !== token) {
+        clearOwnDraft(editable, reply); // epoch/recipient change: never leave our draft behind
+        cleanup();
+        return;
+      }
       var check = verifySendMid(editable, reply, null);
       if (!check.ok) { clearOwnDraft(editable, reply); cleanup(); cancelPending(check.reason); return; }
       var button = api.dom.getFooterSendControl();
       if (button) {
         var beforeClick = verifySendMid(editable, reply, button);
         if (!beforeClick.ok) { clearOwnDraft(editable, reply); cleanup(); cancelPending(beforeClick.reason); return; }
+        if (state.pending.sendLocked) { cleanup(); return; } // one click per part
+        state.pending.sendLocked = true;
         cleanup();
         api.dom.clickElement(button); // captured reference, never requery
-        state.pending = null;
-        removeTestRow('Test message sent');
-        render();
-        pumpQueue();
+        if (typeof onSent === 'function') {
+          onSent();
+        } else {
+          state.pending = null;
+          removeTestRow('Test message sent');
+          render();
+          pumpQueue();
+          monitorSentDraft(token, editable, reply);
+        }
         return;
       }
       if (Date.now() >= (state.sendWaitDeadline || deadline)) {
         clearOwnDraft(editable, reply);
+        state.lastError = 'send-control-not-available';
         cleanup();
         cancelPending('send-control-not-available');
         return;
@@ -1711,6 +1895,76 @@
       }
     }
     attempt();
+  }
+
+  function beginInsert(token, parts, index) {
+    var part = parts[index];
+    var editable = null;
+    state.programmaticInsert = true;
+    try {
+      var start = verifySendStart(); // fresh recipient + empty-composer checks
+      if (!start.ok) throw new AbortSend(start.reason);
+      editable = start.editable;
+      api.dom.focusElement(editable);
+      var afterFocus = verifySendMid(editable, null, null);
+      if (!afterFocus.ok) throw new AbortSend(afterFocus.reason);
+      var pending = state.pending;
+      if (!pending || pending.token !== token) return;
+      pending.sendLocked = false;
+      pending.partIndex = index;
+      pending.ownDraft = part; // recorded BEFORE insertion for cancel/epoch cleanup
+      pending.draftEditable = editable;
+      if (api.dom.setElementText(editable, part) === false) throw new AbortSend('draft-insertion-failed');
+      waitForDraftText(token, editable, part, function () {
+        afterPartSent(token, parts, index, editable, part);
+      });
+    } catch (error) {
+      if (editable && state.pending && state.pending.draftEditable === editable) clearOwnDraft(editable, part);
+      state.lastError = error && error.reason ? error.reason : 'send-aborted';
+      cancelPending(state.lastError);
+    } finally {
+      state.programmaticInsert = false;
+    }
+  }
+
+  function waitBetweenParts(token, parts, index) {
+    var delay = PART_GAP_MIN_MS +
+      Math.floor(Math.random() * (PART_GAP_MAX_MS - PART_GAP_MIN_MS + 1));
+    var timer = setTimeout(function () {
+      if (!state.pending || state.pending.token !== token || state.pending.partTimer !== timer) return;
+      state.pending.partTimer = null;
+      if (token !== state.epoch) return;
+      var check = verifySendStart(); // bounded condition wait, then recheck
+      if (!check.ok) { cancelPending(check.reason); return; }
+      beginInsert(token, parts, index);
+    }, delay);
+    state.pending.partTimer = timer;
+  }
+
+  function sendPart(token, parts, index) {
+    if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+    if (index >= parts.length) { finishPending(''); return; }
+    if (index > 0) {
+      var start = verifySendStart();
+      if (!start.ok) { cancelPending(start.reason); return; }
+      waitBetweenParts(token, parts, index);
+      return;
+    }
+    beginInsert(token, parts, index);
+  }
+
+  function sendParts(token, parts, fallbackText) {
+    if (token !== state.epoch || !state.pending || state.pending.token !== token) return false;
+    var prepared = parseReplyParts(Array.isArray(parts) ? parts : [], fallbackText);
+    if (!prepared.length) {
+      state.lastError = 'companion-invalid-reply';
+      finishPending('companion-invalid-reply');
+      return false;
+    }
+    state.pending.parts = prepared;
+    state.pending.partIndex = 0;
+    sendPart(token, prepared, 0);
+    return true;
   }
 
   function onCompanionResult(token, message, response) {
@@ -1738,38 +1992,18 @@
     }
 
     var reply = '';
+    var parsed = null;
     try {
-      var parsed = JSON.parse(String((response && response.responseText) || ''));
+      parsed = JSON.parse(String((response && response.responseText) || ''));
       if (parsed && typeof parsed.reply === 'string') reply = parsed.reply.trim();
-    } catch (e) { reply = ''; }
+    } catch (e) { reply = ''; parsed = null; }
     if (!reply || reply.length > 1000) {
       state.lastError = 'companion-invalid-reply';
       finishPending('companion-invalid-reply');
       return;
     }
 
-    var editable = null;
-    var inserted = false;
-    state.programmaticInsert = true;
-    try {
-      var start = verifySendStart();
-      if (!start.ok) throw new AbortSend(start.reason);
-      editable = start.editable;
-      api.dom.focusElement(editable);
-      var afterFocus = verifySendMid(editable, null, null);
-      if (!afterFocus.ok) throw new AbortSend(afterFocus.reason);
-
-      if (api.dom.setElementText(editable, reply) === false) throw new AbortSend('draft-insertion-failed');
-      inserted = true;
-
-      waitForDraftText(token, editable, reply); // Lexical commits asynchronously
-      inserted = false; // ownership of the draft now belongs to the wait path
-    } catch (error) {
-      if (inserted) clearOwnDraft(editable, reply);
-      cancelPending(error && error.reason ? error.reason : 'send-aborted');
-    } finally {
-      state.programmaticInsert = false;
-    }
+    sendParts(token, parsed && parsed.parts, reply);
   }
 
   function pumpQueue() {
@@ -1808,7 +2042,9 @@
       ? conversationId : state.conversationId;
     if (!state.batch || state.batch.conversationId !== cid) {
       discardBatch();
-      var current = { token: ++state.epoch, conversationId: cid, texts: [], timer: null };
+      // Batch windows use their own counter: opening one must never strand an
+      // in-flight generation whose callbacks are keyed to state.epoch.
+      var current = { token: ++state.batchCounter, conversationId: cid, texts: [], timer: null };
       state.batch = current;
       current.timer = setTimeout(function () { flushBatch(current.token); }, state.batchDelaySeconds * 1000);
     }
@@ -1827,6 +2063,12 @@
     }
     var texts = current.texts.slice();
     if (!texts.length) return false;
+    if (state.queue.length >= MAX_QUEUE) {
+      state.queueOverflow = true;
+      state.lastError = 'reply-queue-full';
+      render();
+      return false;
+    }
     state.queue.push({ texts: texts, conversationId: current.conversationId });
     pumpQueue();
     return true;
@@ -1855,6 +2097,10 @@
       });
     } catch (e) {
       state.lastError = 'companion-unavailable';
+      // The item was already dequeued by pumpQueue: put it back, but do not
+      // retry in a tight loop. The next scan (or flush) pumps it safely.
+      state.queue.unshift(message);
+      state.epoch += 1; // this generation never started
       render();
       return;
     }
@@ -1930,6 +2176,12 @@
 
     if (state.selectedKey) {
       if (!identity.ok || !sameRecipient(identity) || identity.paneKey !== state.selectedPaneKey) {
+        // A sidebar row hidden by virtualization is not a chat switch: keep
+        // the live buffer/pending reply; verification still fails closed above.
+        if (!identity.ok && identity.reason === 'chat-list-row-missing' && stableIdentityUnchanged()) {
+          render();
+          return;
+        }
         state.paused = true;
         state.lastError = identity.ok ? 'recipient-changed-paused' : identity.reason;
         state.lastBlocked = '';
@@ -2032,7 +2284,8 @@
       (els.secretInput && target === els.secretInput) ||
       (els.modelSelect && target === els.modelSelect) ||
       (els.effortSelect && target === els.effortSelect) ||
-      (els.batchInput && target === els.batchInput)
+      (els.batchInput && target === els.batchInput) ||
+      (els.splitInput && target === els.splitInput)
     ));
   }
   function onKey(event) {
@@ -2280,6 +2533,12 @@
       '.waar-secret .waar-label input:focus { border-color:#5aa9ff;',
       '  box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
       '.waar-secret .waar-pill { align-self:flex-end; padding:6px 14px; }',
+      '.waar-parts { display:flex; flex-direction:column; gap:6px; padding-top:6px;',
+      '  border-top:1px solid rgba(255,255,255,.08); }',
+      '.waar-parts input { display:block; width:100%; margin-top:6px; padding:8px 10px;',
+      '  border-radius:10px; border:1px solid rgba(255,255,255,.17); background:rgba(4,8,14,.7);',
+      '  color:#ffffff; font-size:12px; transition:border-color .16s ease, box-shadow .16s ease; }',
+      '.waar-parts input:focus { border-color:#5aa9ff; box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
       '.waar-disclosure { align-self:flex-start; padding:5px 11px; font-size:10px; }',
       '.waar-subpanel { display:none; flex-direction:column; gap:8px; padding:10px;',
       '  border-radius:12px; background:rgba(4,8,14,.55); border:1px solid rgba(255,255,255,.12);',
@@ -2368,12 +2627,37 @@
     els.secretInput = els.secretField.input;
 
     els.batchField = addField(panel, 'Delay (seconds)', 'number', 'Save settings',
-      function (value) { setBatchDelay(value); });
+      function (value) {
+        if (setBatchDelay(value) && els.splitInput) setSplitCount(els.splitInput.value);
+      });
     els.batchWrap = els.batchField.wrap;
     els.batchInput = els.batchField.input;
     els.batchInput.setAttribute('min', '0');
     els.batchInput.setAttribute('max', '300');
     els.batchInput.value = String(state.batchDelaySeconds);
+
+    // The parts input sits next to Delay and shares its Save settings button.
+    var splitWrap = document.createElement('div');
+    splitWrap.setAttribute('data-waar-ui', '');
+    setClass(splitWrap, 'waar-parts');
+    var splitLabel = document.createElement('label');
+    splitLabel.setAttribute('data-waar-ui', '');
+    setClass(splitLabel, 'waar-label');
+    splitLabel.textContent = 'Parts (1–3)';
+    els.splitInput = document.createElement('input');
+    els.splitInput.setAttribute('data-waar-ui', '');
+    setClass(els.splitInput, 'waar-input');
+    els.splitInput.type = 'number';
+    els.splitInput.tabIndex = 0;
+    els.splitInput.setAttribute('autocomplete', 'off');
+    els.splitInput.setAttribute('spellcheck', 'false');
+    els.splitInput.setAttribute('min', '1');
+    els.splitInput.setAttribute('max', '3');
+    els.splitInput.value = String(state.splitCount);
+    splitLabel.appendChild(els.splitInput);
+    splitWrap.appendChild(splitLabel);
+    panel.appendChild(splitWrap);
+    els.splitWrap = splitWrap;
 
     els.disclosureButton = addButton(panel, 'Model & effort', 'models', 'waar-pill waar-disclosure',
       'Choose an optional companion model and effort');
@@ -2469,6 +2753,8 @@
     sendTestMessage: sendTestMessage,
     setAvailability: setAvailability,
     setBatchDelay: setBatchDelay,
+    setSplitCount: setSplitCount,
+    sendParts: sendParts,
     enqueueMessage: enqueueMessage,
     flushBatch: flushBatch,
     setSecret: setSecret,
