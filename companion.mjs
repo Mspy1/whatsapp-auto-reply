@@ -30,6 +30,17 @@ import {
   subtle,
 } from 'node:crypto';
 
+// The companion relies on AbortSignal.any / AbortSignal.timeout, which require
+// Node >= 20.3. The supported floor is 22; package.json engines must declare
+// the same value. Only the major version is checked so prereleases of a
+// supported major are accepted.
+export const MIN_SUPPORTED_NODE_MAJOR = 22;
+export function isSupportedNodeVersion(version) {
+  const match = typeof version === 'string' && /^v?(\d+)\./.exec(version);
+  if (!match) return false;
+  return Number(match[1]) >= MIN_SUPPORTED_NODE_MAJOR;
+}
+
 // ---------------------------------------------------------------------------
 // Constants from the provider's documented flow / official devkit
 // ---------------------------------------------------------------------------
@@ -214,14 +225,32 @@ export async function seedPersonalityConfig(dir, fsImpl = fsp) {
 
 // Local sessions are keyed ONLY by an opaque conversationId (never by a name,
 // phone number, JID or other recipient metadata). SIWC has no server-side
-// session, so everything here is a local snapshot.
+// session, so everything here is a local snapshot. The key is scoped by config
+// dir so two companions with different dirs never share a persona snapshot.
 const SESSION_CACHE = new Map();
+// Bounded module cache: without eviction a long-lived companion accumulates one
+// session per conversation id forever.
+export const SESSION_CACHE_LIMIT = 256;
 const DEFAULT_SESSION_ID = '__local_single_turn__';
+const sessionCacheKey = (dir, id) => `${String(dir)}\u0000${id}`;
+
+function evictSessionCache() {
+  while (SESSION_CACHE.size > SESSION_CACHE_LIMIT) {
+    const oldest = SESSION_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    SESSION_CACHE.delete(oldest);
+  }
+}
 
 /**
  * Get (or create) the local session for an opaque conversation id. The persona
- * is read from disk at most once per id; later replies in the same session reuse
- * the cached snapshot and the same mutable `history` array.
+ * is read from disk at most once per (config dir, id); later replies in the same
+ * session reuse the cached snapshot and the same mutable `history` array.
+ *
+ * What is cached is the LOAD PROMISE, not a half-built session: concurrent
+ * first-callers await the same read and can never observe DEFAULT_PERSONALITY
+ * while the real persona is still being read.
+ *
  * Third argument accepts an fsImpl, `{ fsImpl }`, `{ readPersonality }`, or a
  * read function directly so the read count is testable.
  */
@@ -231,18 +260,31 @@ export async function getOrCreateSession(conversationId, dir = defaultConfigDir(
     (typeof options?.readFile === 'function' ? options : fsp);
   const reader = typeof options === 'function' ? options
     : (typeof fromOptions.readPersonality === 'function' ? fromOptions.readPersonality : readPersonality);
-  const key = typeof conversationId === 'string' && conversationId ? conversationId : DEFAULT_SESSION_ID;
-  const cached = SESSION_CACHE.get(key);
-  if (cached) return cached;
-  const session = { id: key, personality: DEFAULT_PERSONALITY, history: [], model: undefined, effort: undefined };
-  SESSION_CACHE.set(key, session); // set before awaiting: concurrent replies share one read
-  try {
-    const value = await reader(dir, fsImpl);
-    session.personality = typeof value === 'string' && value ? value : DEFAULT_PERSONALITY;
-  } catch {
-    session.personality = DEFAULT_PERSONALITY;
+  const sessionId = typeof conversationId === 'string' && conversationId ? conversationId : DEFAULT_SESSION_ID;
+  const key = sessionCacheKey(dir, sessionId);
+  let pending = SESSION_CACHE.get(key);
+  if (!pending) {
+    const session = { id: sessionId, personality: DEFAULT_PERSONALITY, history: [], model: undefined, effort: undefined };
+    pending = (async () => {
+      try {
+        const value = await reader(dir, fsImpl);
+        session.personality = typeof value === 'string' && value ? value : DEFAULT_PERSONALITY;
+      } catch {
+        session.personality = DEFAULT_PERSONALITY;
+      }
+      return session;
+    })();
+    void pending.catch(() => undefined); // reader errors are swallowed above
+    SESSION_CACHE.set(key, pending);
+    evictSessionCache();
   }
-  return session;
+  return await pending;
+}
+
+/** Forget a cached session so a cleared history cannot be resurrected from memory. */
+function invalidateSession(dir, conversationId) {
+  if (dir === undefined || dir === null) return;
+  SESSION_CACHE.delete(sessionCacheKey(dir, conversationId));
 }
 
 /**
@@ -277,6 +319,7 @@ const PUBLIC_ERRORS = Object.freeze({
   sharing_not_enabled: 'ChatGPT plan usage is not enabled for this account.',
   invalid_model_selection: 'Unknown model, provider, or reasoning level.',
   invalid_conversation_id: 'Invalid conversation id.',
+  unsupported_node: 'This companion requires Node.js 22 or newer.',
   internal: 'Internal error.',
 });
 
@@ -401,19 +444,29 @@ export async function saveHistory(storage, conversationId, turns) {
   });
 }
 
-/** Delete one conversation's history file (used by the clear-history CLI). */
-export async function clearHistory(storage, conversationId) {
+/**
+ * Delete one conversation's history file (used by the clear-history CLI). When
+ * a config dir is supplied, also drop the cached session so the next reply
+ * cannot reload the cleared turns from in-memory state.
+ */
+export async function clearHistory(storage, conversationId, dir) {
   if (!isValidConversationId(conversationId)) throw new CompanionError('invalid_conversation_id');
   await storage.delete(historyFileName(conversationId));
+  if (dir !== undefined) invalidateSession(dir, conversationId);
   return true;
 }
 
 // The persona is untrusted text: neutralize known delimiters so it cannot
-// forge a tag, but keep it verbatim otherwise and put it FIRST.
+// forge a tag, and neutralize the literal split marker so a persona cannot
+// inject extra parts into a single-part reply. Kept verbatim otherwise and put
+// FIRST; the operational rules (the only legitimate source of a split marker)
+// always follow.
 function personaForInstructions(personality) {
   const text = cleanPersonalityText(personality);
   if (!text) return '';
-  const safe = text.replace(/<\/?(?:personality|instructions|availability_note|incoming_message|previous_user_message)>/gi, '[tag]');
+  const safe = text
+    .replace(/<\/?(?:personality|instructions|availability_note|incoming_message|previous_user_message)>/gi, '[tag]')
+    .split(SPLIT_MARKER).join('[split]');
   return Array.from(safe).slice(0, PERSONALITY_MAX_CHARS).join('');
 }
 
@@ -1013,7 +1066,9 @@ export function createFileStorage(dir, fsImpl = fsp) {
   async function set(name, value) {
     await fsImpl.mkdir(dir, { recursive: true, mode: 0o700 });
     const dest = full(name);
-    const tmp = `${dest}.tmp`;
+    // Unique temp file per write: concurrent rotations of the same credential
+    // file must never clobber one another's temporary content.
+    const tmp = `${dest}.${randomUUID()}.tmp`;
     await fsImpl.writeFile(tmp, JSON.stringify(value), { mode: 0o600 });
     try { await fsImpl.chmod(tmp, 0o600); } catch { /* best effort on all platforms */ }
     await fsImpl.rename(tmp, dest);
@@ -1205,6 +1260,15 @@ export function createCompanion(options = {}) {
   const defaultProviderId = providers[DEFAULT_PROVIDER_ID] ? DEFAULT_PROVIDER_ID : providerIds[0];
   const clients = providerClients ?? { [defaultProviderId]: provider };
   const clientFor = (id) => clients[id] ?? provider;
+  // Connections are scoped per provider: the default provider keeps the legacy
+  // `connection.json` name, every other provider gets its own file. No token
+  // issued to one provider is ever handed to another provider's client.
+  const connectionFileFor = (providerId) => providerId === defaultProviderId
+    ? CONNECTION_FILE
+    : `connection_${providerId}.json`;
+  // In-flight refreshes are coalesced per provider so concurrent callers cannot
+  // double-spend a single-use rotating refresh token.
+  const refreshPromises = new Map();
   // Cache per provider; `null` means "fetched but unavailable", `undefined`
   // (absent) means "not fetched yet".
   const catalogCache = new Map();
@@ -1247,19 +1311,24 @@ export function createCompanion(options = {}) {
     active -= 1;
   }
 
-  async function readConnectionRaw() {
-    const conn = await storage.get(CONNECTION_FILE);
+  async function readConnectionRaw(providerId = defaultProviderId) {
+    const conn = await storage.get(connectionFileFor(providerId));
     return conn ?? null;
   }
 
-  async function readConnection() {
-    const conn = await readConnectionRaw();
+  async function readConnection(providerId = defaultProviderId) {
+    const conn = await readConnectionRaw(providerId);
     return conn && conn.status === 'connected' ? conn : null;
   }
 
-  async function getAccessToken(providerId = defaultProviderId) {
-    const client = clientFor(providerId);
-    let conn = await readConnection();
+  /**
+   * Actually perform one refresh. The connection is re-read here (rather than
+   * trusting the caller's stale snapshot) so that a request arriving after an
+   * earlier coalesced refresh sees the fresh grant and never reuses a spent
+   * rotating token.
+   */
+  async function performRefresh(providerId, client) {
+    const conn = await readConnection(providerId);
     if (!conn || !conn.accessToken || !conn.clientId) throw new CompanionError('not_connected');
     if (!hasSharingScopes(conn.scopes)) throw new CompanionError('sharing_not_enabled');
     if (nowMs() < conn.expiresAt - 30_000) return { conn, token: conn.accessToken };
@@ -1270,14 +1339,11 @@ export function createCompanion(options = {}) {
       refreshToken: conn.refreshToken,
       previousScopes: conn.scopes ?? [],
     });
-    // A refresh that drops either plan-usage scope must not enable inference,
-    // and must not persist the downgraded grant over the last good record.
-    if (!hasSharingScopes(rotated.scopes)) throw new CompanionError('sharing_not_enabled');
-    let identity;
-    if (rotated.idToken) {
-      identity = await client.verifyIdToken(rotated.idToken, conn.clientId);
-      if (identity.subject !== conn.subject) throw new CompanionError('not_connected');
-    }
+    // Refresh tokens rotate on use. Persist the rotated grant BEFORE validating
+    // it: a scope downgrade or identity mismatch must not strand the user by
+    // discarding the token the provider has already spent and replaced. The
+    // checks below still block inference, and hasSharingScopes() gates every
+    // later getAccessToken() call, so a downgraded grant stays inert.
     const next = {
       ...conn,
       accessToken: rotated.accessToken,
@@ -1285,11 +1351,43 @@ export function createCompanion(options = {}) {
       expiresAt: rotated.expiresAt,
       scopes: rotated.scopes,
       savedAt: new Date(nowMs()).toISOString(),
-      ...(rotated.idToken ? { idToken: rotated.idToken } : {}),
-      ...(identity?.email ? { email: identity.email } : {}),
     };
-    await storage.set(CONNECTION_FILE, next);
+    await storage.set(connectionFileFor(providerId), next);
+
+    // A refresh that drops either plan-usage scope must not enable inference.
+    if (!hasSharingScopes(rotated.scopes)) throw new CompanionError('sharing_not_enabled');
+    let identity;
+    if (rotated.idToken) {
+      identity = await client.verifyIdToken(rotated.idToken, conn.clientId);
+      if (identity.subject !== conn.subject) throw new CompanionError('not_connected');
+      // Adopt the verified identity only after every check has passed.
+      const enriched = {
+        ...next,
+        idToken: rotated.idToken,
+        ...(identity.email ? { email: identity.email } : {}),
+      };
+      await storage.set(connectionFileFor(providerId), enriched);
+      return { conn: enriched, token: enriched.accessToken };
+    }
     return { conn: next, token: next.accessToken };
+  }
+
+  async function getAccessToken(providerId = defaultProviderId) {
+    const client = clientFor(providerId);
+    const conn = await readConnection(providerId);
+    if (!conn || !conn.accessToken || !conn.clientId) throw new CompanionError('not_connected');
+    if (!hasSharingScopes(conn.scopes)) throw new CompanionError('sharing_not_enabled');
+    if (nowMs() < conn.expiresAt - 30_000) return { conn, token: conn.accessToken };
+    if (!conn.refreshToken) throw new CompanionError('not_connected');
+
+    let pending = refreshPromises.get(providerId);
+    if (!pending) {
+      pending = performRefresh(providerId, client);
+      refreshPromises.set(providerId, pending);
+      void pending.catch(() => undefined); // every caller observes the same error
+    }
+    try { return await pending; }
+    finally { if (refreshPromises.get(providerId) === pending) refreshPromises.delete(providerId); }
   }
 
   async function infer({ message, messages, availability, splitCount, provider: providerId, model, effort, conversationId }, signal) {
@@ -1309,7 +1407,7 @@ export function createCompanion(options = {}) {
       }
       if (!models.some((m) => m.slug === model)) throw new CompanionError('invalid_model_selection');
       chosen = model;
-      await storage.set(CONNECTION_FILE, { ...conn, model: chosen });
+      await storage.set(connectionFileFor(selectedProvider), { ...conn, model: chosen });
     } else if (conn.model) {
       // Legacy path: an old two-key body keeps using the stored model and makes
       // no extra catalog request.
@@ -1325,7 +1423,7 @@ export function createCompanion(options = {}) {
       }
       chosen = models[0]?.slug;
       if (typeof chosen !== 'string' || !chosen) throw new CompanionError('not_connected');
-      await storage.set(CONNECTION_FILE, { ...conn, model: chosen });
+      await storage.set(connectionFileFor(selectedProvider), { ...conn, model: chosen });
     }
 
     // Effort is validated against the model's dynamic effort list. The catalog
@@ -1391,6 +1489,8 @@ export function createCompanion(options = {}) {
         'cache-control': 'no-store',
         'referrer-policy': 'no-referrer',
         'x-content-type-options': 'nosniff',
+        // Rate-limited clients get a bounded retry hint.
+        ...(status === 429 ? { 'retry-after': '1' } : {}),
         // Intentionally no Access-Control-Allow-* headers (no CORS).
       });
       res.end(payload);
@@ -1411,8 +1511,12 @@ export function createCompanion(options = {}) {
     if (!isLoopbackHost(req.headers.host, boundPort)) return fail('host_rejected', 403);
 
     const auth = req.headers.authorization;
-    const authorized = typeof auth === 'string' && auth.startsWith('Bearer ') &&
-      timingSafeEqualStr(auth.slice(7), pairingSecret);
+    // RFC 7235: the auth scheme is case-insensitive ("bearer" == "Bearer").
+    // Authenticate BEFORE disclosing endpoint shape (allowed methods/content
+    // types) so an unauthenticated caller learns nothing about the routes.
+    const scheme = typeof auth === 'string' && /^Bearer[ \t]+/i.exec(auth);
+    const authorized = !!scheme && timingSafeEqualStr(auth.slice(scheme[0].length), pairingSecret);
+    if (!authorized) return fail('unauthorized', 401);
 
     const urlPath = (req.url ?? '').split('?')[0];
     if (urlPath === '/models') {
@@ -1420,12 +1524,22 @@ export function createCompanion(options = {}) {
         res.setHeader('Allow', 'GET');
         return fail('method_not_allowed', 405);
       }
-      if (!authorized) return fail('unauthorized', 401);
       if (isDisconnected()) return;
       try {
-        const { token } = await getAccessToken();
         const models = [];
+        let connectedProviders = 0;
         for (const providerId of providerIds) {
+          // A token is bound to the provider that issued it: fetch it per
+          // selected provider, never reuse the default provider's token.
+          let token;
+          try { ({ token } = await getAccessToken(providerId)); connectedProviders += 1; }
+          catch (err) {
+            // With several providers registered, one that has never signed in
+            // simply contributes no models; it must not borrow another
+            // provider's token. With a single provider, preserve the 503.
+            if (err?.code === 'not_connected' && providerIds.length > 1) continue;
+            throw err;
+          }
           const list = await clientFor(providerId).listModels(token, { signal: controller.signal });
           for (const m of list) {
             const efforts = await effortsFor(providerId, m.slug);
@@ -1438,6 +1552,7 @@ export function createCompanion(options = {}) {
             });
           }
         }
+        if (connectedProviders === 0) throw new CompanionError('not_connected');
         // Only model metadata: no message text, credentials or tokens.
         return send(200, {
           providers: providerIds.map((id) => ({ id, label: providers[id].label ?? id })),
@@ -1462,8 +1577,6 @@ export function createCompanion(options = {}) {
     if (typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)) {
       return fail('unsupported_media_type', 415);
     }
-
-    if (!authorized) return fail('unauthorized', 401);
 
     let rawBody;
     try { rawBody = await readBody(req, limits.maxBodyBytes); }
@@ -1495,23 +1608,30 @@ export function createCompanion(options = {}) {
       // it before persistence so the assistant turn never contains markers,
       // and always return the same {reply, parts} contract to the userscript.
       const { reply, parts } = splitReply(generated, validated.value.splitCount ?? 1);
+      // A completed stream with no usable text is a failed inference, not a
+      // successful empty reply.
+      if (typeof reply !== 'string' || !reply.trim()) throw new CompanionError('inference_failed');
       if (!isDisconnected()) {
         const { conversationId, message, messages } = validated.value;
         // Persist ONLY after a successful, non-empty reply for a valid opaque
         // id. Never on failure/abort/invalid reply. Batched texts become one
         // user turn each, in arrival order, followed by one assistant turn;
-        // the whole updated history is written once. Local memory is
-        // best-effort and contains no recipient metadata; failures never block
-        // the reply and are never logged (content/ids stay out of logs).
-        if (isValidConversationId(conversationId) && typeof reply === 'string' && reply.trim()) {
+        // the whole updated history is written once. Both the live array and
+        // the file are bounded. Local memory is best-effort and contains no
+        // recipient metadata; failures never block the reply or get logged.
+        if (isValidConversationId(conversationId)) {
           try {
             const session = await getOrCreateSession(conversationId, configDir, fsImpl);
             const history = await sessionHistory(session, conversationId, storage);
             const incoming = Array.isArray(messages)
               ? messages.map((text) => ({ role: 'user', content: text }))
               : [{ role: 'user', content: message }];
-            history.push(...incoming, { role: 'assistant', content: reply });
-            await saveHistory(storage, conversationId, history);
+            const updated = boundedHistory([...history, ...incoming, { role: 'assistant', content: reply }]);
+            // Keep the in-memory snapshot bounded too; a long-lived session
+            // must not grow its history array without limit.
+            session.history = updated;
+            session._historyRef = updated;
+            await saveHistory(storage, conversationId, updated);
           } catch { /* best-effort: the reply is still delivered */ }
         }
         send(200, { reply, parts });
@@ -1533,7 +1653,26 @@ export function createCompanion(options = {}) {
     }
   }
 
-  const handler = (req, res) => { void handle(req, res); };
+  const handler = (req, res) => {
+    // Last-resort boundary: a synchronous throw inside handle() (e.g. a broken
+    // response object) must never become an unhandled rejection, and must never
+    // leak provider or credential detail to the client.
+    void handle(req, res).catch(() => {
+      try {
+        if (!res?.writableEnded && !res?.destroyed) {
+          const payload = JSON.stringify({ error: safeErrorMessage('internal') });
+          res.writeHead(500, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-length': Buffer.byteLength(payload),
+            'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(payload);
+        }
+      } catch { /* response is already gone */ }
+    });
+  };
 
   function start() {
     return new Promise((resolve, reject) => {
@@ -1689,7 +1828,7 @@ export function createCompanion(options = {}) {
     getOrCreateSession: (id) => getOrCreateSession(id, configDir, fsImpl),
     // History is local memory, separate from OAuth: signOut deliberately does
     // not touch it. Clear it explicitly with `clear-history <conversationId>`.
-    clearHistory: (id) => clearHistory(storage, id),
+    clearHistory: (id) => clearHistory(storage, id, configDir),
     get pairingSecret() { return pairingSecret; },
     ready, rotateSecret,
     port, host, limits,
@@ -1699,8 +1838,17 @@ export function createCompanion(options = {}) {
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
+const KNOWN_COMMANDS = new Set(['serve', 'signin', 'signout', 'rotate-secret', 'clear-history']);
+
 export async function main(argv = process.argv.slice(2), options = {}) {
   const command = argv[0] ?? 'serve';
+  // Validate the command (and its arguments) BEFORE constructing a companion:
+  // an unknown command or bad id must not seed personality/pairing files.
+  if (!KNOWN_COMMANDS.has(command)) throw new CompanionError('unknown_command');
+  if (command === 'clear-history' && !isValidConversationId(argv[1])) {
+    throw new CompanionError('invalid_conversation_id');
+  }
+  if (!isSupportedNodeVersion(process.versions.node)) throw new CompanionError('unsupported_node');
   const { log: logger = console.log, ...companionOptions } = options;
   const companion = createCompanion({ ...companionOptions, log: logger });
   // Load (or generate + save) the persisted pairing secret before any command.
