@@ -577,7 +577,7 @@ test('production source is scoped, sandboxed and does not expose the test hook',
   assert.match(SOURCE, /Kişi bilgisi/);
   assert.match(SOURCE, /Contact info/);
   assert.match(SOURCE, /DD\.MM\.YYYY/);
-  assert.match(SOURCE, /@version      0\.7\.2/);
+  assert.match(SOURCE, /@version      0\.8\.0/);
   assert.match(SOURCE, /waar\.conversationIds/);
   assert.match(SOURCE, /randomUUID/);
   assert.match(SOURCE, /getRandomValues/);
@@ -1555,8 +1555,8 @@ test('modern glass panel keeps its head style and minimal aria-live status (brow
   const h = makeBrowserHarness({ header: 'Ali Veli' });
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   assert.ok(panel, 'panel exists');
-  assert.equal(panel.getAttribute('data-waar-build'), '0.7.2');
-  assert.match(panel.getAttribute('aria-label') || '', /0\.7\.2/);
+  assert.equal(panel.getAttribute('data-waar-build'), '0.8.0');
+  assert.match(panel.getAttribute('aria-label') || '', /0\.8\.0/);
   assert.equal(panel.getAttribute('class'), 'waar-panel');
   const styleNode = h.head.children.find((node) => node.id === 'waar-panel-style');
   assert.ok(styleNode, 'style id lives in head, not in the panel');

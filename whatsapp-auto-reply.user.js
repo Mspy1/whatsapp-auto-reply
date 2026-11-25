@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WhatsApp One-Contact Auto-Reply (local companion, fail-closed)
 // @namespace    https://example.invalid/waar
-// @version      0.7.2
+// @version      0.8.0
 // @description  Keyboard-operated, fail-closed auto-reply for ONE explicitly selected 1:1 chat (verified phone number or confirmed display name). Only two states: enabled sends replies automatically, disabled does nothing. Local opaque per-conversation memory; stable chat binding; optional model/effort; F8 toggles Enable/Disable. Replies come from a local companion app, never from page tokens.
 // @match        https://web.whatsapp.com/*
 // @sandbox      DOM
@@ -91,7 +91,7 @@
   if (typeof location === 'undefined' || !location) return;
   if (location.protocol !== 'https:' || location.hostname !== 'web.whatsapp.com') return;
 
-  var BUILD = '0.7.2';
+  var BUILD = '0.8.0';
   var COMPANION_URL = 'http://127.0.0.1:8765/reply';
   var MODELS_URL = 'http://127.0.0.1:8765/models';
   var SEED_URL = 'http://127.0.0.1:8765/session/seed';
