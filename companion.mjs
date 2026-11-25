@@ -1355,11 +1355,24 @@ export function createCompanion(options = {}) {
     await storage.set(connectionFileFor(providerId), next);
 
     // A refresh that drops either plan-usage scope must not enable inference.
+    // (Scope checks are re-applied by every later getAccessToken call.)
     if (!hasSharingScopes(rotated.scopes)) throw new CompanionError('sharing_not_enabled');
     let identity;
     if (rotated.idToken) {
-      identity = await client.verifyIdToken(rotated.idToken, conn.clientId);
-      if (identity.subject !== conn.subject) throw new CompanionError('not_connected');
+      // An identity failure must be durable, not just reject this request. The
+      // rotated grant stays stored so re-auth is not stranded on a spent token,
+      // but the record is marked non-connected: readConnection() then refuses it
+      // on every later access instead of silently skipping verification.
+      const quarantine = async () => {
+        await storage.set(connectionFileFor(providerId), { ...next, status: 'requires_reauth' });
+        throw new CompanionError('not_connected');
+      };
+      try {
+        identity = await client.verifyIdToken(rotated.idToken, conn.clientId);
+      } catch {
+        await quarantine();
+      }
+      if (!identity || identity.subject !== conn.subject) await quarantine();
       // Adopt the verified identity only after every check has passed.
       const enriched = {
         ...next,

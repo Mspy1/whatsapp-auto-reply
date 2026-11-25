@@ -2238,6 +2238,55 @@ describe('companion hardening (task 5)', () => {
     } finally { await companion.stop(); }
   });
 
+  // Round 1 regression: an identity failure must be durable, not just block the
+  // triggering request. The rotated grant stays stored for re-auth but must be
+  // marked non-connected so a later access cannot skip verification.
+  async function assertIdentityFailureIsDurable(verifyIdToken) {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000;
+    await storage.set('connection.json', conn);
+    let refreshes = 0;
+    let streams = 0;
+    const companion = createCompanion({
+      port: 0, pairingSecret: HARD_SECRET, storage,
+      provider: fakeProvider({
+        async refreshToken() {
+          refreshes += 1;
+          return { accessToken: 'at2', refreshToken: 'rt2', expiresAt: Date.now() + 3600_000, scopes: SCOPES.split(' '), idToken: 'it2' };
+        },
+        async verifyIdToken() { return verifyIdToken(); },
+        async streamResponse() { streams += 1; return 'MUST-NOT-HAPPEN'; },
+      }),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const post = () => raw(p, { headers: authHeader(HARD_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }) });
+      const first = await post();
+      assert.equal(first.status, 503, 'the identity failure must reject the triggering request');
+      assert.equal(JSON.parse(first.body).error, 'The companion is not connected. Sign in first.');
+      const second = await post();
+      assert.equal(second.status, 503, 'a later request must not reuse the unverified rotated token');
+      assert.equal(JSON.parse(second.body).error, 'The companion is not connected. Sign in first.');
+      assert.equal(refreshes, 1, 'no second refresh with the already-spent token');
+      assert.equal(streams, 0, 'inference must never run');
+      const stored = await storage.get('connection.json');
+      assert.equal(stored.status, 'requires_reauth');
+      assert.equal(stored.refreshToken, 'rt2', 'the rotated refresh token is retained for re-auth');
+      assert.deepEqual(await companion.getSession(), { connected: false });
+    } finally { await companion.stop(); }
+  }
+
+  test('harden 15: subject mismatch quarantines the rotated grant durably', async () => {
+    await assertIdentityFailureIsDurable(() => ({ subject: 'a-different-subject', email: 'other@example.com' }));
+  });
+
+  test('harden 16: a verifyIdToken error quarantines the rotated grant durably', async () => {
+    await assertIdentityFailureIsDurable(() => { throw new CompanionError('invalid_id_token'); });
+  });
+
   test('harden 9: /models never sends one provider\'s token to another provider', async () => {
     const second = 'other';
     const providers = {
