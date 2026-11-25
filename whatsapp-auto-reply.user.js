@@ -94,6 +94,7 @@
   var BUILD = '0.7.2';
   var COMPANION_URL = 'http://127.0.0.1:8765/reply';
   var MODELS_URL = 'http://127.0.0.1:8765/models';
+  var SEED_URL = 'http://127.0.0.1:8765/session/seed';
   var SECRET_KEY = 'waar.pairingSecret';
   var AVAILABILITY_KEY = 'waar.availability';
   var MODEL_KEY = 'waar.model';
@@ -124,6 +125,11 @@
   var MAX_PROCESSED = 1000;
   var MAX_QUEUE = 20;
   var TIMEOUT_MS = 20000;
+  // Activation context: at most 12 messages TOTAL across both directions.
+  var MAX_SEED_MESSAGES = 12;
+  var MAX_SEED_TEXT_CHARS = 1000;
+  var MAX_SEED_TOTAL_CHARS = 8000;
+  var SEED_STATUS = 'Context unavailable; using current memory';
   // Self-test affordance: one synthetic inbound row, no second person needed.
   var TEST_MESSAGE = 'Merhaba nasılsınız?';
   var TEST_TIMEOUT_MS = 25000;
@@ -371,6 +377,13 @@
     catchUpIds: new Set(),
     lastCatchUpKey: '',
     catchUpStatus: '',
+    // One bounded seed attempt per activation. A failure is reported once and
+    // never retried by a later scan, message or generation.
+    contextStatus: '',
+    seedPending: false,
+    seedToken: 0,
+    seedRequest: null,
+    seedTimer: null,
     batchCounter: 0, // separate from generation `epoch`: a window never strands a reply
     batch: null, // {token, conversationId, texts, timer}: one fixed window
     modelMeta: {},
@@ -910,6 +923,7 @@
       if (view.cancelReason) lines.push('Cancelled: ' + view.cancelReason);
       if (view.testStatus) lines.push(view.testStatus); // self-test result, verbatim and concise
       if (view.catchUpStatus) lines.push(view.catchUpStatus); // fixed, human-safe line
+      if (view.contextStatus) lines.push(view.contextStatus); // fixed, human-safe line
       els.status.textContent = lines.join('\n'); // untrusted text is never parsed as HTML
       els.status.style.whiteSpace = 'pre-line';
     }
@@ -1246,6 +1260,7 @@
       cancelReason: cancelText(state.lastCancelReason),
       testStatus: state.testStatus || '',
       catchUpStatus: state.catchUpStatus || '',
+      contextStatus: state.contextStatus || '',
       pending: !!state.pending
     };
     var json = JSON.stringify(view);
@@ -1486,6 +1501,99 @@
     return '';
   }
 
+  // -------------------------------------------------------------------------
+  // Activation context (task 10)
+  // Read the rendered tail once at Enable. Only plain-text rows with proven
+  // direction are eligible: selected-contact stamp -> user, own outgoing row
+  // -> assistant. Synthetic/test rows and system stamps are never seeded.
+  // -------------------------------------------------------------------------
+  function seedMessages() {
+    var rows = api.dom.getRenderedRows ? api.dom.getRenderedRows() : [];
+    var picked = [];
+    for (var i = rows.length - 1; i >= 0 && picked.length < MAX_SEED_MESSAGES; i--) {
+      var row = rows[i];
+      if (!row || isSyntheticRow(row)) continue; // self-test and marker rows never seed
+      if (row.element && row.element.closest && row.element.closest('[data-waar-test-row]')) continue;
+      if (stampCategory(row)) continue; // rename / forward / group system stamps
+      if (row.hasText === false || typeof row.text !== 'string' || !row.text.trim()) continue; // media/deleted
+      if (row.jid && state.selectedJid && row.jid !== state.selectedJid) continue;
+      var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+      if (!direction.known || (row.fromMe === true && direction.incoming)) continue;
+      var text = Array.from(row.text.trim()).slice(0, MAX_SEED_TEXT_CHARS).join('');
+      if (!text) continue;
+      picked.push({ role: direction.incoming ? 'user' : 'assistant', text: text });
+    }
+    picked.reverse(); // DOM order is chronological; the walk above is backwards
+    var total = picked.reduce(function (sum, item) { return sum + Array.from(item.text).length; }, 0);
+    while (picked.length && total > MAX_SEED_TOTAL_CHARS) {
+      total -= Array.from(picked[0].text).length;
+      picked.shift(); // drop the oldest until the 8,000-char total fits
+    }
+    return picked;
+  }
+
+  function cancelSeed() {
+    state.seedToken += 1;
+    state.seedPending = false;
+    if (state.seedRequest && typeof state.seedRequest.abort === 'function') {
+      try { state.seedRequest.abort(); } catch (e) { /* already finished */ }
+    }
+    state.seedRequest = null;
+    if (state.seedTimer) {
+      try { clearTimeout(state.seedTimer); } catch (e) { /* noop */ }
+      state.seedTimer = null;
+    }
+  }
+
+  function seedContext() {
+    state.contextStatus = ''; // each activation starts with a clean status
+    var cid = state.conversationId;
+    var secret = readSecret();
+    if (!validConversationId(cid) || !secret) return; // no attempt, no retry
+    var messages = seedMessages();
+    var token = ++state.seedToken;
+    var settled = false;
+    var request = null;
+    var timer = null;
+    state.seedPending = true;
+    function finish(ok) {
+      if (settled || token !== state.seedToken) return;
+      settled = true;
+      state.seedPending = false;
+      state.seedRequest = null;
+      if (timer) { try { clearTimeout(timer); } catch (e) { /* noop */ } timer = null; }
+      state.seedTimer = null;
+      // Fail soft: the bot stays enabled and the companion keeps its own memory.
+      if (!ok) state.contextStatus = SEED_STATUS;
+      render();
+      pumpQueue(); // the first eligible generation may now start
+    }
+    try {
+      request = GM_xmlhttpRequest({
+        method: 'POST',
+        url: SEED_URL,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
+        data: JSON.stringify({ conversationId: cid, messages: messages }),
+        anonymous: true,
+        redirect: 'error',
+        timeout: TIMEOUT_MS,
+        onload: function (response) { finish(!!response && response.status === 200); },
+        onerror: function () { finish(false); },
+        ontimeout: function () { finish(false); },
+        onabort: function () {}
+      });
+    } catch (e) { finish(false); return; }
+    if (settled) return; // a synchronous local response already finished it
+    state.seedRequest = request;
+    timer = setTimeout(function () {
+      if (settled || token !== state.seedToken) return;
+      try { if (request && request.abort) request.abort(); } catch (e) { /* noop */ }
+      finish(false);
+    }, TIMEOUT_MS);
+    state.seedTimer = timer;
+    render();
+  }
+
   function enable() {
     clearTestState();
     cancelPending('re-enabled');
@@ -1545,6 +1653,9 @@
     state.lastBlocked = '';
     resetTypingFromDom();
     captureElements();
+    // Seed before any eligible generation. pumpQueue waits for this attempt to
+    // settle, so the companion sees the context tail before the first /reply.
+    seedContext();
     // One guarded tail row at most; this is the only place catch-up runs.
     catchUpLastMessage(id);
     render(); // refresh the optional companion catalog (non-blocking)
@@ -1555,6 +1666,7 @@
   // Disable replaces pause: abort pending work and clear the selection.
   function disable() {
     clearTestState();
+    cancelSeed();
     cancelPending('disabled');
     state.paused = true;
     // Remember the chat the catch-up dedupe set belongs to before blanking it.
@@ -2332,6 +2444,9 @@
   }
 
   function pumpQueue() {
+    // The single seed attempt from this Enable owns the first generation. On
+    // failure finish() clears this gate instead of retrying forever.
+    if (state.seedPending) return;
     if (state.pending || state.paused || !state.queue.length) return;
     if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
     var item = state.queue.shift();
@@ -3362,6 +3477,8 @@
     onModelChange: onModelChange,
     onEffortChange: onEffortChange,
     buildReplyPayload: buildReplyPayload,
+    seedMessages: seedMessages,
+    seedContext: seedContext,
     notifyComposerActivity: notifyComposerActivity,
     notifyComposition: notifyComposition,
     notifyBeforeInput: notifyBeforeInput,

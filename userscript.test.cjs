@@ -185,6 +185,12 @@ function failModel(h, status = 503) {
   assert.ok(request, 'a /models request was made');
   request.onload({ status, responseText: 'not json' });
 }
+function completeSeed(h, status = 200, responseText = '{"ok":true}') {
+  const request = h.seedRequests[h.seedRequests.length - 1];
+  assert.ok(request, 'a /session/seed request was made');
+  request.onload({ status, responseText });
+  return request;
+}
 function trustedClick(el) { el.dispatchEvent({ type: 'click', isTrusted: true }); }
 function testButton(h) {
   return h.body.querySelectorAll('[role="group"]')[0].querySelectorAll('button')
@@ -275,8 +281,9 @@ function makeHarness(options = {}) {
     }
   };
 
-  const requests = [];
+  const requests = []; // /reply only, so pre-existing generation assertions stay exact
   const modelRequests = [];
+  const seedRequests = []; // /session/seed only; auto-settled unless opted out
   const gmValues = new Map(options.gmValues || []);
   const prompts = [];
   const timers = options.timers || null;
@@ -336,7 +343,12 @@ function makeHarness(options = {}) {
       ontimeout: details.ontimeout, onabort: details.onabort
     };
     if (/\/models(?:\?|$)/.test(details.url || '')) modelRequests.push(request);
-    else requests.push(request);
+    else if (/\/session\/seed(?:\?|$)/.test(details.url || '')) {
+      seedRequests.push(request);
+      if (options.autoSeed !== false) {
+        request.onload(options.seedResponse || { status: 200, responseText: '{"ok":true}' });
+      }
+    } else requests.push(request);
     return request;
   }
 
@@ -366,7 +378,7 @@ function makeHarness(options = {}) {
   vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
   if (!api) throw new Error('no test hook');
   api.dom = adapter;
-  return { api, fixture, requests, modelRequests, gmValues, prompts, timers, number, jid, firstId, sandbox };
+  return { api, fixture, requests, modelRequests, seedRequests, gmValues, prompts, timers, number, jid, firstId, sandbox };
 }
 
 // ---------------------------------------------------------------------------
@@ -475,8 +487,9 @@ function makeBrowserHarness(options = {}) {
     }
   };
   composer.focus = () => { documentStub.activeElement = composer; composer.focused = true; };
-  const requests = [];
+  const requests = []; // /reply only
   const modelRequests = [];
+  const seedRequests = []; // /session/seed only; auto-settled unless opted out
   const gmValues = new Map(options.gmValues || []);
   const browserObservers = [];
   const timers = options.timers || null;
@@ -500,7 +513,12 @@ function makeBrowserHarness(options = {}) {
         ontimeout: details.ontimeout, onabort: details.onabort
       };
       if (/\/models(?:\?|$)/.test(details.url || '')) modelRequests.push(request);
-      else requests.push(request);
+      else if (/\/session\/seed(?:\?|$)/.test(details.url || '')) {
+        seedRequests.push(request);
+        if (options.autoSeed !== false) {
+          request.onload(options.seedResponse || { status: 200, responseText: '{"ok":true}' });
+        }
+      } else requests.push(request);
       return request;
     },
     GM_getValue: (key, fallback) => (gmValues.has(key) ? gmValues.get(key) : fallback),
@@ -516,7 +534,7 @@ function makeBrowserHarness(options = {}) {
   vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
   if (!api) throw new Error('browser harness: no hook');
   return {
-    api, requests, modelRequests, gmValues, timers, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
+    api, requests, modelRequests, seedRequests, gmValues, timers, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
     sandbox,
     triggerObserver: () => browserObservers.slice().forEach((observer) => {
       if (observer.callback) observer.callback([]);
@@ -4239,4 +4257,130 @@ test('task 9 fix: A → Disable → B clears dedupe; same-contact re-Enable keep
   assert.equal(h.api.state.catchUpIds.has(`false_${other}_BTAIL`), true, 'B tail is recorded');
   assert.equal(h.requests.length, 2, 'B tail is a fresh catch-up');
   assert.equal(JSON.parse(h.requests[1].details.data).message, 'son B');
+});
+
+// ---------------------------------------------------------------------------
+// task 10: activation context seeding
+// ---------------------------------------------------------------------------
+
+test('task 10: source wires one bounded seed attempt before generation', () => {
+  assert.match(SOURCE, /\/session\/seed/);
+  assert.match(SOURCE, /MAX_SEED_MESSAGES = 12/);
+  assert.match(SOURCE, /MAX_SEED_TEXT_CHARS = 1000/);
+  assert.match(SOURCE, /MAX_SEED_TOTAL_CHARS = 8000/);
+  assert.match(SOURCE, /Context unavailable; using current memory/);
+  assert.match(SOURCE, /seedContext\(\);/);
+  assert.match(SOURCE, /if \(state\.seedPending\) return;/);
+  assert.doesNotMatch(SOURCE, /retrySeed|seedRetries|seedAgain/);
+});
+
+test('task 10: Enable seeds the last 12 rendered messages from both sides in order', () => {
+  const rows = Array.from({ length: 14 }, (_, i) => makeRow(
+    '14155550100@c.us', `false_14155550100@c.us_M${i}`,
+    { text: `mesaj-${i}`, incoming: i % 2 === 0 }
+  ));
+  const h = makeHarness({ rows, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1, 'one seed attempt on Enable');
+  const details = h.seedRequests[0].details;
+  assert.equal(details.url, 'http://127.0.0.1:8765/session/seed');
+  assert.equal(details.method, 'POST');
+  assert.equal(details.headers.Authorization, 'Bearer pair-secret-123');
+  assert.equal(details.anonymous, true);
+  assert.equal(details.redirect, 'error');
+  const body = JSON.parse(details.data);
+  assert.deepEqual(Object.keys(body).sort(), ['conversationId', 'messages']);
+  assert.ok(h.api.validConversationId(body.conversationId), 'only the opaque UUID crosses loopback');
+  assert.equal(body.messages.length, 12, '12 is the TOTAL across both sides');
+  assert.deepEqual(body.messages, Array.from({ length: 12 }, (_, i) => {
+    const index = i + 2; // oldest two rendered rows fall outside the tail
+    return { role: index % 2 === 0 ? 'user' : 'assistant', text: `mesaj-${index}` };
+  }));
+  assert.deepEqual(Object.keys(body.messages[0]).sort(), ['role', 'text']);
+  assert.doesNotMatch(details.data, /14155550100|c\.us|\+1 415|pair-secret-123/);
+  assert.equal(h.requests.length, 0, 'seeding itself never starts a /reply');
+});
+
+test('task 10: unproven, media and synthetic rows are skipped; fewer than 12 still seed', () => {
+  const jid = '14155550100@c.us';
+  const id = (n) => `false_${jid}_T${n}`;
+  const rows = [
+    makeRow(jid, id(0), { text: 'inbound', incoming: true }),
+    makeRow(jid, id(1), { text: '', incoming: true }), // media/deleted: no plain text
+    makeRow(jid, id(2), { text: 'ambiguous', incoming: true, directionKnown: false }),
+    makeRow(jid, 'waar-test-synthetic', { text: 'synthetic', incoming: true }),
+    makeRow(jid, id(4), { text: 'outbound', incoming: false }),
+    makeRow(jid, id(5), { text: 'last inbound', incoming: true }),
+  ];
+  const h = makeHarness({ rows, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const body = JSON.parse(h.seedRequests[0].details.data);
+  assert.deepEqual(body.messages, [
+    { role: 'user', text: 'inbound' },
+    { role: 'assistant', text: 'outbound' },
+    { role: 'user', text: 'last inbound' },
+  ]);
+});
+
+test('task 10: seed text and total are bounded before the wire', () => {
+  const jid = '14155550100@c.us';
+  const rows = Array.from({ length: 9 }, (_, i) => makeRow(
+    jid, `false_${jid}_L${i}`, { text: '🙂'.repeat(1100), incoming: i % 2 === 0 }
+  ));
+  const h = makeHarness({ rows, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const body = JSON.parse(h.seedRequests[0].details.data);
+  assert.equal(body.messages.length, 8, 'oldest rows drop until the 8,000-char total fits');
+  assert.ok(body.messages.every((m) => Array.from(m.text).length === 1000));
+  assert.equal(body.messages.reduce((sum, m) => sum + Array.from(m.text).length, 0), 8000);
+});
+
+test('task 10: the first generation waits for the seed attempt, then runs once', () => {
+  const h = makeHarness({ autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1);
+  assert.equal(h.requests.length, 0);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'seed gate holds the first eligible generation');
+  completeSeed(h);
+  assert.equal(h.requests.length, 1, 'generation resumes after the seed settles');
+  h.api.scan();
+  assert.equal(h.seedRequests.length, 1, 'later scans never retry the seed');
+});
+
+test('task 10: a failed seed reports a safe status, keeps the bot on and never retries', () => {
+  const h = makeHarness({ autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  completeSeed(h, 503, '{"error":"provider echoed private text"}');
+  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.equal(view.contextStatus, 'Context unavailable; using current memory');
+  assert.equal(view.paused, false, 'the bot stays enabled');
+  assert.doesNotMatch(JSON.stringify(view), /provider echoed private text/);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a failed seed does not block replies');
+  h.api.scan();
+  assert.equal(h.seedRequests.length, 1, 'no retry from scans or generations');
+  assert.equal(h.fixture.statuses[h.fixture.statuses.length - 1].contextStatus,
+    'Context unavailable; using current memory');
+});
+
+test('task 10: an active synthetic self-test row is never seeded (browser DOM)', () => {
+  const h = makeBrowserHarness({ crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  h.api.enable();
+  assert.equal(h.seedRequests.length, 1);
+  assert.ok(h.api.sendTestMessage());
+  const seeded = h.api.seedMessages();
+  assert.equal(seeded.some((m) => m.text === 'Merhaba nasılsınız?'), false);
+  assert.equal(seeded.some((m) => /waar-test-/.test(m.text)), false);
+  assert.equal(h.seedRequests.length, 1, 'the test row does not trigger another seed');
 });

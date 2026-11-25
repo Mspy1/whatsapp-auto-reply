@@ -143,6 +143,15 @@ export const HISTORY_LIMITS = Object.freeze({
   filePrefix: 'history_',
 });
 
+// Activation context seeding. 12 is the TOTAL across both directions, never
+// 12 per side. The same bounds as the local history are enforced on the wire
+// before any text reaches storage or the provider.
+export const SEED_LIMITS = Object.freeze({
+  maxMessages: 12,
+  maxMessageChars: 1000,
+  maxTotalChars: 8000,
+});
+
 // ---------------------------------------------------------------------------
 // User-authored personality. Stored next to the credentials in the local
 // config dir; read ONCE when a local session is created, then reused for every
@@ -456,6 +465,23 @@ export async function clearHistory(storage, conversationId, dir) {
   return true;
 }
 
+/**
+ * Replace one opaque conversation's bounded history with a seeded tail. Both
+ * the persisted file and the live session array are replaced so no older
+ * synthetic or stale turn survives. /reply appends to this tail afterwards.
+ */
+async function replaceSeededHistory(storage, conversationId, turns, dir = defaultConfigDir(), fsImpl = fsp) {
+  if (!isValidConversationId(conversationId)) throw new CompanionError('invalid_conversation_id');
+  const session = await getOrCreateSession(conversationId, dir, fsImpl);
+  // Bind the session to this storage instance before overwriting its array.
+  await sessionHistory(session, conversationId, storage);
+  session.history = turns.slice();
+  session._historyRef = session.history;
+  session._historySource = storage;
+  await saveHistory(storage, conversationId, turns);
+  return session.history;
+}
+
 // The persona is untrusted text: neutralize known delimiters so it cannot
 // forge a tag, and neutralize the literal split marker so a persona cannot
 // inject extra parts into a single-part reply. Kept verbatim otherwise and put
@@ -642,6 +668,63 @@ export function validateReplyBody(value, limits = LIMITS) {
     out.testOnly = true;
   }
   return { ok: true, value: out };
+}
+
+// ---------------------------------------------------------------------------
+// Activation context seeding (POST /session/seed)
+//
+// The userscript sends ONLY an opaque id plus role/text pairs. No recipient
+// identity, personality text, pairing secret or provider metadata is accepted
+// or returned. Seeded text is untrusted and is neutralized once, on arrival,
+// before it can be stored or rendered into a provider request.
+// ---------------------------------------------------------------------------
+const SEED_KEYS = new Set(['conversationId', 'messages']);
+const SEED_MESSAGE_KEYS = new Set(['role', 'text']);
+const SEED_TAG_RE = /<\/?(?:incoming_message|previous_user_message|personality|instructions|availability_note)>/gi;
+
+export function neutralizeSeedText(value) {
+  if (typeof value !== 'string') return '';
+  const kept = [];
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    if (ch === '\n' || ch === '\t') { kept.push(ch); continue; }
+    if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) continue;
+    kept.push(ch);
+  }
+  return kept.join('').replace(SEED_TAG_RE, '[tag]').split(SPLIT_MARKER).join('[split]');
+}
+
+/** Exact whitelist for POST /session/seed; 0-12 items, 12 being the total. */
+export function validateSeedBody(value) {
+  if (!isObject(value)) return { ok: false };
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || keys.some((key) => !SEED_KEYS.has(key))) return { ok: false };
+  if (!isValidConversationId(value.conversationId)) return { ok: false, code: 'invalid_conversation_id' };
+  if (!Array.isArray(value.messages) || value.messages.length > SEED_LIMITS.maxMessages) return { ok: false };
+  let total = 0;
+  const messages = [];
+  for (const item of value.messages) {
+    if (!isObject(item)) return { ok: false };
+    const itemKeys = Object.keys(item);
+    if (itemKeys.length !== 2 || itemKeys.some((key) => !SEED_MESSAGE_KEYS.has(key))) return { ok: false };
+    if (item.role !== 'user' && item.role !== 'assistant') return { ok: false };
+    if (typeof item.text !== 'string' || !item.text.trim()) return { ok: false };
+    const size = charCount(item.text);
+    if (size > SEED_LIMITS.maxMessageChars) return { ok: false };
+    total += size;
+    if (total > SEED_LIMITS.maxTotalChars) return { ok: false };
+    messages.push({ role: item.role, text: item.text });
+  }
+  return { ok: true, value: { conversationId: value.conversationId, messages } };
+}
+
+/** Neutralized, bounded turns in the exact order supplied by the userscript. */
+export function seedTurns(messages) {
+  if (!Array.isArray(messages)) return [];
+  return boundedHistory(messages.map((item) => ({
+    role: item.role,
+    content: neutralizeSeedText(item.text),
+  })));
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,6 +1693,44 @@ export function createCompanion(options = {}) {
         if (!isDisconnected()) fail(code, status);
         return;
       }
+    }
+    // Local-only activation context. This route has no provider/identity
+    // requirements and returns no data derived from the seeded text.
+    if (urlPath === '/session/seed') {
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return fail('method_not_allowed', 405);
+      }
+      const seedContentType = req.headers['content-type'];
+      if (typeof seedContentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(seedContentType)) {
+        return fail('unsupported_media_type', 415);
+      }
+      let rawSeed;
+      try { rawSeed = await readBody(req, limits.maxBodyBytes); }
+      catch (err) {
+        const oversized = err instanceof CompanionError && err.code === 'oversized';
+        return fail(oversized ? 'oversized' : 'malformed_request', oversized ? 413 : 400);
+      }
+      let parsedSeed;
+      try { parsedSeed = JSON.parse(rawSeed); } catch { return fail('malformed_request', 400); }
+      const seedValidated = validateSeedBody(parsedSeed);
+      if (!seedValidated.ok) {
+        return fail(seedValidated.code === 'invalid_conversation_id' ? 'invalid_conversation_id' : 'malformed_request', 400);
+      }
+      if (isDisconnected()) return;
+      try {
+        await replaceSeededHistory(
+          storage,
+          seedValidated.value.conversationId,
+          seedTurns(seedValidated.value.messages),
+          configDir,
+          fsImpl,
+        );
+        if (!isDisconnected()) send(200, { ok: true });
+      } catch {
+        if (!isDisconnected()) fail('internal', 500);
+      }
+      return;
     }
     if (urlPath !== '/reply') return fail('not_found', 404);
     if (req.method !== 'POST') {
