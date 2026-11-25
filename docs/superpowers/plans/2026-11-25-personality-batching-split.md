@@ -4,7 +4,7 @@
 
 **Goal:** Make every AI reply start from `personality.cfg`, buffer incoming bursts for a configurable second-based delay, and optionally deliver one answer as up to 3 consecutive human-like messages.
 
-**Architecture:** The companion reads the personality file, validates the extended `/reply` contract, builds the Responses input from buffer + bounded local memory, and parses split parts. The userscript owns the delay timer, settings UI, recipient/cancel checks, and sequential composer sends. The opaque `conversationId` keeps recipient identity out of the companion payload.
+**Architecture:** The companion creates one local session per opaque `conversationId`, reads `personality.cfg` once at session creation, and reuses that snapshot plus bounded local memory for every reply in the session. It validates the extended `/reply` contract, builds the Responses input from buffer + session history, and parses split parts. The userscript owns the delay timer, settings UI, recipient/cancel checks, and sequential composer sends. The opaque `conversationId` keeps recipient identity out of the companion payload.
 
 **Tech Stack:** Tampermonkey userscript, Node.js ESM companion, OpenAI Responses API via SIWC, node test runner.
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- `personality.cfg`: UTF-8, 1–8192 characters, stored in `%APPDATA%\whatsapp-auto-reply`, seeded from `personality.default.cfg`.
+- `personality.cfg`: UTF-8, 1–8192 characters, stored in `%APPDATA%\whatsapp-auto-reply`, seeded from `personality.default.cfg`. Read once per session, never per response.
 - `waar.batchDelaySeconds`: integer 0–300, default 0. Window starts at the first buffered message and never resets on later messages.
 - `waar.splitCount`: integer 1–3, default 1.
 - `/reply` whitelist: `message`, `availability`, `messages`, `splitCount`, `provider`, `model`, `effort`, `conversationId`; exactly one of `message` or `messages` is required; all others optional.
@@ -27,6 +27,7 @@
 - **Chat switch during the delay or between split parts** must discard the buffer/stop remaining parts and never send to another chat — pinned by tasks 2 and 3 tests.
 - **WhatsApp redraw of the same message during buffering** must not duplicate a reply — pinned by task 2 dedupe test.
 - **Personality or batched message trying to act as instructions** must stay untrusted data and cannot override operational rules — pinned by task 1 injection test.
+- **Personality re-read on every response** would be inefficient; the session snapshot must be reused until a new session or restart — pinned by task 1 read-count test.
 - **Bad settings values** (`delay=abc`, `delay=999`, `splitCount=9`, both `message` and `messages`) must be rejected safely without breaking prior two-key clients — pinned by tasks 1 and 4 tests.
 - **Self-test button while Disabled or with an active batch** must do nothing and must not create a composer draft — pinned by task 4 test.
 
@@ -41,11 +42,12 @@
 
 **Interfaces:**
 - Consumes: existing `createFileStorage(dir, fsImpl)`, `buildInstructions(availabilityNote)`, `buildInferenceBody({message, availability, instructions}, model, limits)`, `streamResponse(...)`.
-- Produces: `readPersonality(dir, fsImpl = fsp) -> Promise<string>`; `buildInstructions(availabilityNote, personality, splitCount) -> string`; `splitReply(text, splitCount) -> {reply, parts}`.
+- Produces: `readPersonality(dir, fsImpl = fsp) -> Promise<string>`; `getOrCreateSession(conversationId, dir) -> {id, personality, history, model, effort}`; `buildInstructions(availabilityNote, personality, splitCount) -> string`; `splitReply(text, splitCount) -> {reply, parts}`.
 
 - [ ] **Step 1: Write the failing test**
   - Test `readPersonality` returns seeded default when file missing, reads a valid file verbatim, and falls back for empty/oversize/marker-only content.
-  - Test `buildInstructions` puts personality text first and still contains the untrusted-content and no-invented-availability rules after a malicious personality file.
+  - Test `getOrCreateSession` calls `readPersonality` exactly once for the same `conversationId` across three replies; a different `conversationId` creates a second session and reads again; the same session keeps its `history` array.
+  - Test `buildInstructions` puts the session's personality snapshot first and still contains the untrusted-content and no-invented-availability rules after a malicious personality file.
   - Test `splitReply("A[[SPLIT]]B[[SPLIT]]C", 3)` returns parts `["A","B","C"]` and `splitReply("A[[SPLIT]]B[[SPLIT]]C", 2)` does not return 3 parts.
   - Assert no personality text is written to response headers or logs.
 
@@ -56,7 +58,8 @@
 - [ ] **Step 3: Implement the provider**
   - Add `PERSONALITY_FILE`, `DEFAULT_PERSONALITY`, and `personality.default.cfg`.
   - `readPersonality` validates 1–8192 chars, strips control characters except newlines/tabs, and never throws to the caller.
-  - `buildInstructions` prefixes the personality and appends split instructions only when splitCount is 2 or 3.
+  - `getOrCreateSession` caches personality and history in a per-`conversationId` map; only a new session or companion restart reads the file again.
+  - `buildInstructions` prefixes the session personality and appends split instructions only when splitCount is 2 or 3.
 
 - [ ] **Step 4: Run tests and verify they pass**
   Run: `node --test whatsapp-auto-reply/companion.test.mjs`
@@ -77,7 +80,7 @@
 - Test: `whatsapp-auto-reply/userscript.test.cjs`
 
 **Interfaces:**
-- Consumes: Task 1 `readPersonality`, `buildInstructions`, `splitReply`; existing `saveHistory/loadHistory`, `conversationId`.
+- Consumes: Task 1 `getOrCreateSession` (session holds `personality`, `history`, `model`, `effort`), `buildInstructions`, `splitReply`; existing `saveHistory/loadHistory`, `conversationId`.
 - Produces: `validateReplyBody` accepting `messages` and `splitCount`; `buildInferenceBody({message?, messages?, ...})`; userscript `enqueueMessage(text, conversationId)` and `flushBatch(token)`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -93,7 +96,7 @@
 - [ ] **Step 3: Implement companion side**
   - Extend `validateReplyBody` with the exact whitelist in Global Constraints and conditional keys only when present.
   - In `buildInferenceBody`, use `messages` when present; otherwise fall back to the current single `message` path.
-  - In `infer`, append every incoming text as a separate user turn and the reply as one assistant turn.
+  - In `infer`, get the session with `getOrCreateSession(conversationId, configDir)`, use its personality snapshot and cached history, append every incoming text as a separate user turn and the reply as one assistant turn, then persist the updated history once.
 
 - [ ] **Step 4: Implement userscript side**
   - Add `GM` key `waar.batchDelaySeconds`, panel number input `Delay (seconds)` and `Save settings` button, range 0–300.
