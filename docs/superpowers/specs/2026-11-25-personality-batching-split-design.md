@@ -19,6 +19,10 @@ All AI replies must start from a user-editable system prompt in `personality.cfg
 - No group chat support, no history catch-up before enable, and no reading WhatsApp private storage.
 - No longer-term memory beyond the existing 12-message cap.
 
+## Activation context seeding
+
+When auto-reply is Enabled, the userscript reads the last 12 rendered plain-text rows of the active one-to-one chat (fewer if fewer are reachable), maps messages stamped with the selected contact to `user` and the user's own outgoing rows to `assistant`, and sends them to the companion with the opaque `conversationId`. The companion replaces that session's bounded history with this ordered tail before any new reply is generated, so the model can answer the last message with current context. No phone, name, JID, or WhatsApp metadata is sent; each item is only a role plus the plain text, neutralized as untrusted data. If seeding fails, the bot may still answer using existing local memory and reports a safe status.
+
 ## Last-message catch-up
 
 A settings checkbox `Respond to last message sent` (GM key `waar.respondToLast`, default false) allows one explicit exception to the "only messages after enable" rule. When enabled before/with Enable, the script inspects the rendered tail: if the newest message is an incoming plain-text row from the selected contact and there is no later outgoing row from the user, that one message is enqueued exactly once, even if its timestamp predates activation. It must be deduplicated by its rendered `data-id`, must never walk further back than that one row, and must be allowed only for the confirmed one-to-one chat. If the newest row is outgoing, media, unstamped, or ambiguous, nothing is enqueued and the status says so.

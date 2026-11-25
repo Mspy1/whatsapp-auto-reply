@@ -231,6 +231,14 @@
 
 **Verification:** focused hermetic tests in both suites; full suites green; no browser. Parent runs Task 7 GUI verification only after this task.
 
+### Task 10: Activation context seeding
+
+**Files:** Modify `companion.mjs`, `companion.test.mjs`, `whatsapp-auto-reply.user.js`, `userscript.test.cjs`.
+
+**Scope:** On Enable, collect the last 12 rendered plain-text rows from the active one-to-one chat (fewer if fewer reachable), both incoming and outgoing, map selected-contact stamps to `user` and own outgoing rows to `assistant`, and send them with the opaque `conversationId` to a new authenticated companion endpoint. Companion replaces that session's bounded history with the ordered tail before the next reply. Use only role + plain text; no names/JIDs/phones/metadata; neutralize delimiters. Exclude synthetic self-test rows. Failure to seed reports a safe status but does not disable the bot. Dedupe and cap at 12 items / 1000 chars each / 8000 total.
+
+**Verification:** focused hermetic tests in both suites: 12-tail ordering, fewer-than-12, outgoing/incoming roles, duplicate/re-render safety, seed failure fallback, no raw identity in payload, self-test exclusion. Full suites green.
+
 ### Task 7: Full GUI verification (agent-desktop)
 
 Parent-owned. After Tasks 1–6, load the build into Tampermonkey and verify all controls, model/effort panel, settings, delay batching, split sending, self-test, memory continuity, secret-field cleanup, and minimize badge with agent-desktop. Do NOT push until this passes and the user confirms.
