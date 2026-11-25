@@ -209,6 +209,14 @@
 
 **Verification:** focused userscript tests per finding; full userscript suite green.
 
+### Task 9: Respond-to-last-message checkbox
+
+**Files:** Modify `whatsapp-auto-reply.user.js`, `userscript.test.cjs`.
+
+**Scope:** Add a settings checkbox labelled `Respond to last message sent` persisted as `waar.respondToLast` (default false). When checked at Enable time, enqueue exactly one catch-up candidate: the newest rendered plain-text incoming row from the selected contact only when no later outgoing row exists. Bypass freshness for that one row only; dedupe by its `data-id`; never walk further back; never run for groups/unverified chats; report a safe status when the tail is ambiguous or already answered. Unchecking must not cancel already-sent replies; re-enabling may evaluate the current tail again with dedupe.
+
+**Verification:** focused tests for unanswered latest incoming, already-answered tail, media/unstamped tail, same-name/verified chat only, dedupe on redraw, and checkbox persistence; full userscript suite green. Parent runs GUI verification on yücel.
+
 ### Task 8: Self-test isolation and residual privacy fixes
 
 **Files:** Modify `companion.mjs`, `companion.test.mjs`, `whatsapp-auto-reply.user.js`, `userscript.test.cjs`.

@@ -18,3 +18,11 @@ All AI replies must start from a user-editable system prompt in `personality.cfg
 - No second OAuth provider yet; the provider registry remains extensible only structurally.
 - No group chat support, no history catch-up before enable, and no reading WhatsApp private storage.
 - No longer-term memory beyond the existing 12-message cap.
+
+## Last-message catch-up
+
+A settings checkbox `Respond to last message sent` (GM key `waar.respondToLast`, default false) allows one explicit exception to the "only messages after enable" rule. When enabled before/with Enable, the script inspects the rendered tail: if the newest message is an incoming plain-text row from the selected contact and there is no later outgoing row from the user, that one message is enqueued exactly once, even if its timestamp predates activation. It must be deduplicated by its rendered `data-id`, must never walk further back than that one row, and must be allowed only for the confirmed one-to-one chat. If the newest row is outgoing, media, unstamped, or ambiguous, nothing is enqueued and the status says so.
+
+## Minimize control
+
+The floating panel gets a `Minimize` button like a window control. Clicking it collapses the panel into a small rounded badge fixed at the bottom-right of the page; clicking the badge restores the panel at its previous position and state. Minimizing is visual only: it does not Disable the bot, clear the batch, or cancel generation. The badge must remain keyboard-focusable and labelled in Turkish (`Auto-reply panelini geri aç`).
