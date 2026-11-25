@@ -192,3 +192,23 @@
   git commit -m "feat: complete personality, batching, and split-reply settings"
   git push origin main
   ```
+
+### Task 5: Companion hardening (bug-hunt fixes)
+
+**Files:** Modify `companion.mjs`, `companion.test.mjs`; no userscript/docs changes.
+
+**Scope:** Scope `SESSION_CACHE` by config dir + opaque id; cache and await a load promise so concurrent first-callers never get the default persona; `clearHistory` invalidates cached history; cap live history and add bounded session eviction; neutralize `[[SPLIT]]` in persona text; coalesce token refresh; unique atomic temp filenames; map rotated-refresh validation failure so invalid stored tokens cannot strand; `/models` uses selected-provider token; top-level `handle()` error boundary; case-insensitive Bearer; authenticate before method/content-type disclosure; empty successful reply becomes `inference_failed`; `Retry-After` on 429; Node engine floor 22; validate CLI command before local seeding.
+
+**Verification:** focused hermetic tests per finding; full companion suite green; no live auth/network.
+
+### Task 6: Identity hardening (bug-hunt fixes)
+
+**Files:** Modify `whatsapp-auto-reply.user.js`, `userscript.test.cjs`; no companion/docs changes.
+
+**Scope:** Bind opaque `conversationId` to a stable chat identity distinguishing same-display-name contacts without sending names/JIDs/phones; capture and compare selected sidebar row identity; stop hard-failing phone-mode chats on one bare-ID non-text row; make self-test work in phone mode without pause; re-verify transient identity re-render instead of permanent pause while still failing closed on real switches; remove global `aria-selected` fallback ambiguity; enforce LTR/geometry corroboration for class-free direction claims; fix sidebar title anchor ambiguity and group-rejection fallback; add diagnostics for nonmatching stamps.
+
+**Verification:** focused userscript tests per finding; full userscript suite green.
+
+### Task 7: Full GUI verification (agent-desktop)
+
+Parent-owned. After Tasks 1–6, load the build into Tampermonkey and verify all controls, model/effort panel, settings, delay batching, split sending, self-test, memory continuity, secret-field cleanup, and minimize badge with agent-desktop. Do NOT push until this passes and the user confirms.
