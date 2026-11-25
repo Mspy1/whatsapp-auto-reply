@@ -871,11 +871,12 @@
       } catch (e) { /* selection is best effort; the event still targets the exact editable */ }
       var event = makeBeforeInput('insertText', value);
       if (!event) return false;
-      el.dispatchEvent(event);
-      // Lexical may reject the insertion with preventDefault(); in that case
-      // ownership must NOT be handed to the async wait path. Acceptance is
-      // otherwise proven later by waitForDraftText's exact text check.
-      if (event.defaultPrevented) return false;
+      try { el.dispatchEvent(event); }
+      catch (e) { return false; } // could not dispatch to the exact editable
+      // Lexical ACCEPTS the insertion by calling preventDefault() and commits
+      // the text asynchronously in the React cycle. Never treat that as a
+      // failure: waitForDraftText verifies the exact text before any Send.
+      // Only a missing/failed dispatch is a false return here.
       return true;
     },
     clickElement: function (el) { if (el && el.click) el.click(); },
@@ -1296,12 +1297,16 @@
   function stopTimer() {
     var pending = state.pending;
     if (pending) {
-      ['timer', 'draftTimer', 'sendTimer', 'partTimer'].forEach(function (key) {
+      ['timer', 'draftTimer', 'sendTimer', 'partTimer', 'insertWatchTimer'].forEach(function (key) {
         if (pending[key]) {
           try { clearTimeout(pending[key]); } catch (e) { /* noop */ }
           pending[key] = null;
         }
       });
+      if (pending.insertWatchUnwatch) {
+        try { pending.insertWatchUnwatch(); } catch (e) { /* noop */ }
+        pending.insertWatchUnwatch = null;
+      }
     }
     if (state.sendConfirmTimer) {
       try { clearTimeout(state.sendConfirmTimer); } catch (e) { /* noop */ }
@@ -2330,9 +2335,71 @@
     attempt();
   }
 
+  // A reported insertion failure is not proof that nothing was inserted:
+  // an event may fail to dispatch while the editor still commits the text.
+  // Watch briefly for OUR exact text; if it appears, clear only that draft
+  // and report failure instead of leaving an orphan in a success-looking UI.
+  function watchFailedInsert(token, editable, reply, reason) {
+    if (!state.pending || state.pending.token !== token) return;
+    // Report the failure immediately; never show a success-looking composer.
+    state.lastError = reason;
+    render();
+    var deadline = Date.now() + 2000;
+    var unwatch = null;
+    function cleanup() {
+      if (unwatch) { unwatch(); unwatch = null; }
+      var pending = state.pending;
+      if (pending && pending.insertWatchUnwatch) {
+        try { pending.insertWatchUnwatch(); } catch (e) { /* noop */ }
+        pending.insertWatchUnwatch = null;
+      }
+      if (pending && pending.insertWatchTimer) {
+        try { clearTimeout(pending.insertWatchTimer); } catch (e) { /* noop */ }
+        pending.insertWatchTimer = null;
+      }
+    }
+    function attempt() {
+      if (token !== state.epoch || !state.pending || state.pending.token !== token) { cleanup(); return; }
+      var text = api.dom.getElementText(editable);
+      if (text === reply || text === String(reply) + String(reply)) {
+        clearOwnDraft(editable, reply, text !== reply); // exact own text only
+        state.lastError = reason;
+        cleanup();
+        cancelPending(reason);
+        return;
+      }
+      if (text && text !== reply) { // someone else's text: never clear it
+        state.lastError = 'draft-clearing-failed';
+        cleanup();
+        cancelPending('draft-clearing-failed');
+        return;
+      }
+      if (Date.now() >= deadline) {
+        state.lastError = reason;
+        cleanup();
+        cancelPending(reason);
+        return;
+      }
+      if (!unwatch && typeof api.dom.watchFooter === 'function') {
+        unwatch = api.dom.watchFooter(attempt);
+        if (state.pending && state.pending.token === token) state.pending.insertWatchUnwatch = unwatch;
+      }
+      if (state.pending && !state.pending.insertWatchTimer) {
+        state.pending.insertWatchTimer = setTimeout(function () {
+          if (state.pending && state.pending.token === token) {
+            state.pending.insertWatchTimer = null;
+            attempt();
+          }
+        }, 60);
+      }
+    }
+    attempt();
+  }
+
   function beginInsert(token, parts, index) {
     var part = parts[index];
     var editable = null;
+    var insertFailed = false;
     state.programmaticInsert = true;
     try {
       var start = verifySendStart(); // fresh recipient + empty-composer checks
@@ -2351,17 +2418,22 @@
       if (pending.ownDrafts.indexOf(part) === -1) pending.ownDrafts.push(part);
       pending.ownDraft = part; // active draft, for exact cancel/epoch cleanup
       pending.draftEditable = editable;
-      if (api.dom.setElementText(editable, part) === false) throw new AbortSend('draft-insertion-failed');
-      waitForDraftText(token, editable, part, function () {
-        afterPartSent(token, parts, index, editable, part);
-      });
+      if (api.dom.setElementText(editable, part) === false) {
+        insertFailed = true; // do NOT hand ownership to the wait path
+      } else {
+        waitForDraftText(token, editable, part, function () {
+          afterPartSent(token, parts, index, editable, part);
+        });
+      }
     } catch (error) {
       if (editable && state.pending && state.pending.draftEditable === editable) clearOwnDraft(editable, part);
       state.lastError = error && error.reason ? error.reason : 'send-aborted';
       cancelPending(state.lastError);
+      return;
     } finally {
       state.programmaticInsert = false;
     }
+    if (insertFailed) watchFailedInsert(token, editable, part, 'draft-insertion-failed');
   }
 
   function waitBetweenParts(token, parts, index) {

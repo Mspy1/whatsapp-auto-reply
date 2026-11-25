@@ -3092,18 +3092,65 @@ test('split: an epoch change during Send wait clears the exact own draft', () =>
   assert.equal(h.fixture.composerText, '');
 });
 
-test('split: declined insertion (preventDefault) never hands ownership to the wait path', () => {
+test('Lexical defaultPrevented is acceptance: async commit still sends through the verified Send control', () => {
   const h = makeBrowserHarness();
   configure(h);
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.addRow(`false_${h.jid}_DECL`, 'selam', { timeISO: isoAgo(60000) });
+  h.addRow(`false_${h.jid}_LEX`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
-  h.composer.addEventListener('beforeinput', (event) => event.preventDefault());
-  completeParts(h.requests[0], ['Yazılmamalı']);
-  assert.equal(h.composer.textContent, '');
+  const reply = 'Hi, how are you?';
+  const originalDispatch = h.composer.dispatchEvent.bind(h.composer);
+  let prevented = 0;
+  h.composer.dispatchEvent = (event) => {
+    if (event.type === 'beforeinput' && event.inputType === 'insertText') {
+      event.preventDefault(); // Lexical owns the insertion and commits later
+      prevented += 1;
+      return true;
+    }
+    return originalDispatch(event);
+  };
+  completeParts(h.requests[0], [reply]);
+  assert.equal(prevented, 1, 'the beforeinput event reached Lexical');
+  assert.equal(h.composer.textContent, '', 'text is not present synchronously');
+  assert.notEqual(h.api.state.pending, null, 'ownership belongs to waitForDraftText');
+
+  h.api.notifyComposerActivity(reply); // late own input from the async commit
+  h.composer.textContent = reply; // React/Lexical commit
+  const button = h.makeSendControl(); // mounted after insertion, as in live UI
+  h.triggerObserver();
+
+  assert.equal(h.composer.textContent, reply, 'exact reply inserted as text');
+  assert.ok(button && button.clicks >= 1, 'the verified Send control was clicked');
+  assert.equal(h.api.state.pending, null);
+  assert.equal(h.api.state.lastError, '');
+  assert.equal(h.api.state.lastCancelReason, '');
+});
+
+test('failed insertion with a late exact-text draft clears only that draft and reports failure', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_FAILCOMMIT`, 'selam'));
+  h.api.scan();
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (text === 'Geç cevap') return false; // dispatch reported failure
+    return originalSet(el, text);
+  };
+  completeParts(h.requests[0], ['Geç cevap']);
+  assert.equal(h.fixture.sendClicks, 0);
+  assert.notEqual(h.api.state.pending, null, 'briefly watching for a late own commit');
   assert.equal(h.api.state.lastError, 'draft-insertion-failed');
-  assert.equal(h.list.querySelectorAll('button').length, 0);
+
+  h.fixture.composerText = 'Geç cevap'; // text appears anyway, after the abort
+  finishWait(h); // the insertion-failure watcher rechecks
+
+  assert.equal(h.fixture.sendClicks, 0, 'no send after a reported insertion failure');
+  assert.equal(h.fixture.composerText, '', 'the exact own draft was cleared, not orphaned');
+  assert.equal(h.api.state.pending, null);
+  assert.match(h.fixture.statuses[h.fixture.statuses.length - 1].error, /could not be typed|draft/i);
 });
 
 test('split: a swallowed Send click is bounded, reported and never retried', () => {
