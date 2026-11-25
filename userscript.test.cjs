@@ -4172,7 +4172,7 @@ test('task 9: checkbox persists, mirrors stored values, and unchecking does not 
   assert.equal(a.fixture.sendClicks, 1, 'the in-flight reply is still delivered');
 });
 
-test('task 9: the synthetic self-test row is never a catch-up candidate', () => {
+test('task 9: a mounted synthetic row is rejected by the catch-up guard itself', () => {
   const h = makeBrowserHarness({ header: 'Ali Veli', crypto: { randomUUID: () => TEST_UUID } });
   configure(h);
   const m0 = h.list.querySelectorAll('[data-id]')[0];
@@ -4188,9 +4188,55 @@ test('task 9: the synthetic self-test row is never a catch-up candidate', () => 
   assert.equal(payloadOf(h).message, 'Merhaba nasılsınız?');
   assert.equal(payloadOf(h).testOnly, true);
 
-  h.api.enable(); // the synthetic row is still mounted when re-enabling
-  assert.equal(h.requests.length, 1, 'no catch-up from the synthetic row');
+  // Do NOT re-Enable here: enable() calls clearTestState() first, which would
+  // remove the synthetic row and make this test vacuous. Invoke the guard
+  // directly while the row is still mounted and prove it takes that branch.
+  const mounted = h.list.querySelectorAll('[data-waar-test-row="true"]')[0];
+  assert.ok(mounted, 'the synthetic row is still mounted');
+  assert.equal(h.api.catchUpLastMessage(), 'synthetic',
+    'the guard itself rejects the mounted self-test row');
+  assert.equal(h.requests.length, 1, 'the guard did not enqueue a second candidate');
   assert.equal(Array.from(h.api.state.catchUpIds).some((id) => /waar-test/.test(id)), false,
     'no synthetic id entered the catch-up dedupe set');
-  assert.match(visibleStatus(h), /already answered/i);
+  h.api.render();
+  assert.match(h.api.state.catchUpStatus, /could not be verified/i);
+  assert.match(visibleStatus(h), /could not be verified/i);
+  assert.doesNotMatch(visibleStatus(h), /Merhaba nasılsınız\?|waar-test/,
+    'no synthetic text or id is rendered in the panel');
+});
+
+test('task 9 fix: A → Disable → B clears dedupe; same-contact re-Enable keeps it', () => {
+  const h = makeHarness({ rows: [
+    makeRow('14155550100@c.us', 'false_14155550100@c.us_OLD', { text: 'eski' }),
+    makeRow('14155550100@c.us', 'false_14155550100@c.us_ATAIL', {
+      text: 'son A', timeISO: isoAgo(3600000)
+    })
+  ] });
+  configure(h);
+  h.api.setRespondToLast(true);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.requests.length, 1, 'A tail is caught up');
+  const aTail = 'false_14155550100@c.us_ATAIL';
+  assert.equal(h.api.state.catchUpIds.has(aTail), true);
+
+  h.api.enable(); // same contact: dedupe must survive re-Enable
+  assert.equal(h.requests.length, 1, 'same-contact re-Enable does not repeat A tail');
+  assert.equal(h.api.state.catchUpIds.has(aTail), true);
+
+  h.api.disable(); // selectedKey is blanked here
+  assert.equal(h.api.state.selectedKey, '');
+  const other = '14155550199@c.us';
+  h.fixture.header = '+1 415 555 0199';
+  h.fixture.headerEl = { id: 'header-B' };
+  h.fixture.paneKey = 'pane-B';
+  h.fixture.chatRowKey = 'chat-row-B';
+  h.fixture.rows = [
+    makeRow(other, `false_${other}_B0`, { text: 'eski B' }),
+    makeRow(other, `false_${other}_BTAIL`, { text: 'son B', timeISO: isoAgo(3600000) })
+  ];
+  assert.equal(h.api.enable(), true, 'B is a verified new contact');
+  assert.equal(h.api.state.catchUpIds.has(aTail), false, 'A id is dropped for B');
+  assert.equal(h.api.state.catchUpIds.has(`false_${other}_BTAIL`), true, 'B tail is recorded');
+  assert.equal(h.requests.length, 2, 'B tail is a fresh catch-up');
+  assert.equal(JSON.parse(h.requests[1].details.data).message, 'son B');
 });

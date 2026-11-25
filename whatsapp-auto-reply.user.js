@@ -365,8 +365,11 @@
     splitCount: readSplitCount(),
     respondToLast: readRespondToLast(),
     // Rendered data-ids already answered by the enable-time catch-up. Kept
-    // across Disable so re-enabling cannot repeat the same tail row.
+    // across Disable so re-enabling the SAME contact cannot repeat a tail row.
+    // lastCatchUpKey remembers which identity those ids belong to, because
+    // Disable blanks selectedKey before a different contact can be enabled.
     catchUpIds: new Set(),
+    lastCatchUpKey: '',
     catchUpStatus: '',
     batchCounter: 0, // separate from generation `epoch`: a window never strands a reply
     batch: null, // {token, conversationId, texts, timer}: one fixed window
@@ -1507,7 +1510,10 @@
       return false;
     }
     var rows = api.dom.getRenderedRows();
-    var previousKey = state.selectedKey;
+    // Disable blanks selectedKey, so fall back to the identity the dedupe set
+    // was captured for. This distinguishes A→Disable→A (keep) from A→Disable→B
+    // (clear); a plain reload starts with both values empty.
+    var previousKey = state.selectedKey || state.lastCatchUpKey;
     state.selectedJid = id.jid;
     state.selectedDigits = id.digits || id.name;
     state.selectedName = id.name;
@@ -1520,6 +1526,7 @@
     // chat keeps the dedupe set so its tail is never enqueued twice.
     if (previousKey && previousKey !== nextKey) state.catchUpIds.clear();
     state.selectedKey = nextKey;
+    state.lastCatchUpKey = nextKey;
     state.selectedPaneKey = id.paneKey;
     state.identitySuspended = false;
     state.hardSwitch = false;
@@ -1550,6 +1557,9 @@
     clearTestState();
     cancelPending('disabled');
     state.paused = true;
+    // Remember the chat the catch-up dedupe set belongs to before blanking it.
+    // The next Enable uses this to clear the set only for a DIFFERENT contact.
+    state.lastCatchUpKey = state.selectedKey || state.lastCatchUpKey;
     state.selectedJid = null;
     state.selectedDigits = '';
     state.selectedName = '';
