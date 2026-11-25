@@ -99,9 +99,13 @@ const PAIRING_FILE = 'pairing.json';
 const PAIRING_VERSION = 1;
 
 export const LIMITS = Object.freeze({
-  // Worst case: 8000 batched + 500 note code points at 4 UTF-8 bytes each
-  // (~34 KB) plus JSON framing; 64 KiB keeps full Unicode batches within bounds.
-  maxBodyBytes: 64 * 1024,
+  // A batched body carries at most 16000 incoming code points plus a
+  // 500-code-point availability note. JSON.stringify emits at most 6 bytes per
+  // code point (escaped control chars / lone surrogates), so the absolute
+  // worst case is ~99 KB plus framing: 128 KiB keeps every accepted batch
+  // within the body cap. The old 64 KiB cap was actually exceeded by a
+  // 16000-emoji batch (~65.5 KB), so it is raised together with the batch caps.
+  maxBodyBytes: 128 * 1024,
   maxMessageChars: 4000,
   maxAvailabilityChars: 500,
   maxReplyChars: 2000,
@@ -116,11 +120,13 @@ export const LIMITS = Object.freeze({
   catalogTimeoutMs: 8_000,
   maxConcurrentInference: 1,
   maxPendingInference: 2,
-  // Batched /reply bodies: 1-20 incoming texts, 1-1000 code points each,
-  // 8000 code points in total. The single-message cap stays 4000.
+  // Batched /reply bodies: 1-20 incoming texts, 1-4000 code points each,
+  // 16000 code points in total. The per-message cap matches the
+  // single-message cap (4000), so a 1001-4000 character text is accepted
+  // whether the userscript sends it alone or in a Delay > 0 batch.
   maxMessages: 20,
-  maxBatchMessageChars: 1000,
-  maxBatchTotalChars: 8000,
+  maxBatchMessageChars: 4000,
+  maxBatchTotalChars: 16000,
 });
 
 // The userscript supplies a free-form, user-authored availability note (1-500

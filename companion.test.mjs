@@ -1874,8 +1874,9 @@ describe('batch reply protocol (task 2)', () => {
     for (const bad of [
       { messages: [], availability: 'free' },
       { messages: Array.from({ length: 21 }, () => 'x'), availability: 'free' },
-      { messages: ['x'.repeat(1001)], availability: 'free' },
-      { messages: Array.from({ length: 9 }, () => 'x'.repeat(1000)), availability: 'free' },
+      { messages: ['x'.repeat(4001)], availability: 'free' }, // above the per-message cap
+      { messages: Array.from({ length: 5 }, () => 'x'.repeat(4000)), availability: 'free' }, // 20000 > total cap
+      { messages: ['   '], availability: 'free' }, // non-empty still enforced
       { messages: ['ok', 42], availability: 'free' },
       { messages: 'not-array', availability: 'free' },
       { messages, message: 'hi', availability: 'free' },
@@ -1886,6 +1887,83 @@ describe('batch reply protocol (task 2)', () => {
     assert.equal(split.ok, true);
     assert.equal(split.value.splitCount, 3);
     assert.equal(validateReplyBody({ message: 'hi', availability: 'free', splitCount: 4 }).ok, false);
+  });
+
+  // Task 7 regression: with Delay > 0 the userscript batches every normal
+  // message, so a 1001-4000 code-point text must survive /reply just like the
+  // single-message form. These tests pin the per-message cap at 4000, reject
+  // 4001 safely, and keep the batch-total cap enforced.
+  async function withBatchCompanion(streamText = 'Tamam') {
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: 'L'.repeat(43),
+      storage: connectedStorage(),
+      provider: fakeProvider({ async streamResponse() { return streamText; } }),
+      log: () => {},
+    });
+    await companion.start();
+    return {
+      companion,
+      post: (body) => raw(companion.address().port, { headers: authHeader('L'.repeat(43)), body: JSON.stringify(body) }),
+    };
+  }
+
+  test('task 7: a batched single message of 4000 code points succeeds end to end', async () => {
+    const long = 'x'.repeat(4000);
+    const v = validateReplyBody({ messages: [long], availability: 'free' });
+    assert.equal(v.ok, true);
+    assert.deepEqual(v.value.messages, [long]);
+    const body = buildInferenceBody({ messages: [long], availability: 'free' }, 'm');
+    assert.equal(body.input.length, 1);
+    assert.equal(body.input[0].content, `<incoming_message>${long}</incoming_message>`);
+
+    const h = await withBatchCompanion();
+    try {
+      const r = await h.post({ messages: [long], availability: 'free' });
+      assert.equal(r.status, 200);
+      assert.deepEqual(JSON.parse(r.body), { reply: 'Tamam', parts: ['Tamam'] });
+    } finally { await h.companion.stop(); }
+  });
+
+  test('task 7: a batched 4001-code-point message is rejected safely', async () => {
+    const long = 'x'.repeat(4001);
+    assert.equal(validateReplyBody({ messages: [long], availability: 'free' }).ok, false);
+    assert.throws(
+      () => buildInferenceBody({ messages: [long], availability: 'free' }, 'm'),
+      (e) => e instanceof CompanionError && e.code === 'malformed_request',
+    );
+    const h = await withBatchCompanion();
+    try {
+      const r = await h.post({ messages: [long], availability: 'free' });
+      assert.equal(r.status, 400);
+      assert.deepEqual(Object.keys(JSON.parse(r.body)), ['error']);
+      assert.doesNotMatch(r.body, /x{20}/); // rejected text is never echoed back
+    } finally { await h.companion.stop(); }
+  });
+
+  test('task 7: the 16000-code-point batch total is still enforced', () => {
+    const atLimit = Array.from({ length: 4 }, () => 'x'.repeat(4000)); // 16000 exactly
+    assert.equal(validateReplyBody({ messages: atLimit, availability: 'free' }).ok, true);
+    const overLimit = Array.from({ length: 5 }, () => 'x'.repeat(4000)); // 20000
+    assert.equal(validateReplyBody({ messages: overLimit, availability: 'free' }).ok, false);
+    assert.throws(
+      () => buildInferenceBody({ messages: overLimit, availability: 'free' }, 'm'),
+      (e) => e instanceof CompanionError && e.code === 'malformed_request',
+    );
+    assert.equal(LIMITS.maxBatchTotalChars, 16000);
+  });
+
+  test('task 7: a full-Unicode batch at the new cap fits the raised body budget', async () => {
+    const messages = Array.from({ length: 4 }, () => '🙂'.repeat(4000)); // 16000 code points / 64000 UTF-8 bytes
+    const availability = '⏰'.repeat(500); // 2000 UTF-8 bytes
+    const bytes = Buffer.byteLength(JSON.stringify({ messages, availability }));
+    assert.ok(bytes > 64 * 1024, `fixture ${bytes} exceeds the old 64 KiB cap`);
+    assert.ok(bytes <= LIMITS.maxBodyBytes, `fixture ${bytes} within ${LIMITS.maxBodyBytes}`);
+    const h = await withBatchCompanion();
+    try {
+      const r = await h.post({ messages, availability });
+      assert.equal(r.status, 200);
+    } finally { await h.companion.stop(); }
   });
 
   test('batch: buildInferenceBody wraps every incoming message as untrusted user input in order', () => {
