@@ -209,6 +209,20 @@
 
 **Verification:** focused userscript tests per finding; full userscript suite green.
 
+### Task 8: Self-test isolation and residual privacy fixes
+
+**Files:** Modify `companion.mjs`, `companion.test.mjs`, `whatsapp-auto-reply.user.js`, `userscript.test.cjs`.
+
+**Scope:**
+- Add an explicit test-only marker to the `/reply` contract; self-test replies must NOT be appended to the real contact's persistent history. Old clients without the marker continue normally.
+- Clean up orphaned atomic-write temp files on failure.
+- Prevent a stale connection snapshot from reverting a concurrent token rotation when persisting a chosen model.
+- Revoke quarantined grants on sign-out, not only `connected` records.
+- Delete provider-scoped credential files on sign-out (future providers).
+- Any other Critical/Important finding from the second bug-hunt round not already fixed in Tasks 5–6.
+
+**Verification:** focused hermetic tests in both suites; full suites green; no browser. Parent runs Task 7 GUI verification only after this task.
+
 ### Task 7: Full GUI verification (agent-desktop)
 
 Parent-owned. After Tasks 1–6, load the build into Tampermonkey and verify all controls, model/effort panel, settings, delay batching, split sending, self-test, memory continuity, secret-field cleanup, and minimize badge with agent-desktop. Do NOT push until this passes and the user confirms.
