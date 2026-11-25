@@ -3925,3 +3925,46 @@ test('identity harden 11: unknown codes and dynamic identity details stay out of
   assert.doesNotMatch(mismatch.body.querySelectorAll('.waar-status')[0].textContent,
     /header=|Başka Kişi|selected-chat-row-mismatch/);
 });
+
+// ---------------------------------------------------------------------------
+// Task 6, fix round 1: centered/ambiguous geometry is never direction evidence
+// ---------------------------------------------------------------------------
+
+test('identity harden 7 fix: a centered stamped row is skipped; a left stamp and an explicit class still send', () => {
+  const centeredGeometry = { left: 900, right: 983, width: 83, top: 0, bottom: 20, height: 20 };
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  // Class-free, exact selected-contact stamp, but neither a left nor a right
+  // lane: rowGeometry() reports '' for this centered bubble.
+  h.addRow('CENTER_STAMP', 'merhaba', {
+    noDirection: true, explorer: true, sender: 'Waffle',
+    timeISO: isoAgo(60000), rect: centeredGeometry
+  });
+  h.api.scan();
+  assert.equal(h.api.state.paused, false, 'an ambiguous row never pauses the chat');
+  assert.equal(h.requests.length, 0, 'a centered stamped row is not enqueued');
+  assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /sender direction unproven/);
+
+  // A clearly left-aligned stamped row with the same sender still sends.
+  h.addRow('LEFT_STAMP', 'selam', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'left-stamped live Turkish mode still works');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'selam');
+
+  // Explicit message-in remains authoritative even at the same centered lane.
+  const withClass = makeBrowserHarness({ header: 'Waffle' });
+  configure(withClass);
+  assert.equal(withClass.api.enable(), true);
+  armFreshness(withClass);
+  withClass.addRow('CLASS_CENTER', 'sınıf mesajı', {
+    explorer: true, sender: 'Waffle', timeISO: isoAgo(60000), rect: centeredGeometry
+  });
+  withClass.api.scan();
+  assert.equal(withClass.requests.length, 1, 'an explicit message-in class wins over geometry');
+  assert.equal(JSON.parse(withClass.requests[0].details.data).message, 'sınıf mesajı');
+});

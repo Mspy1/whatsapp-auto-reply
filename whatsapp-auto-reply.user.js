@@ -998,9 +998,13 @@
     if (stamped.known) {
       if (stamped.incoming) {
         // Geometry is not decoration when there is no explicit class: an RTL
-        // document or a right-hand bubble cannot prove an incoming message.
+        // document cannot use lane alignment as evidence. rowGeometry()
+        // returns '' for a centered/ambiguous bubble, so an EMPTY geometry is
+        // never corroboration, even with a matching stamp. A clear left lane
+        // is enough; the pre-existing live-Turkish right-lane case is kept.
         if (!documentIsLtr()) return { known: false };
-        if (!row.geometry || row.geometry === 'left' || isLiveTurkishStamp(row)) return stamped;
+        if (row.geometry === 'left' ||
+            (row.geometry === 'right' && isLiveTurkishStamp(row))) return stamped;
         return { known: false };
       }
       return stamped; // a non-matching stamp only says "not the selected contact"
