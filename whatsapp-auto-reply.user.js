@@ -94,6 +94,9 @@
   var EFFORT_KEY = 'waar.effort';
   var PROVIDER_KEY = 'waar.provider';
   var CONVERSATION_IDS_KEY = 'waar.conversationIds';
+  var BATCH_DELAY_KEY = 'waar.batchDelaySeconds';
+  var DEFAULT_BATCH_DELAY = 0;
+  var MAX_BATCH_DELAY = 300;
   // Exactly the opaque ID shapes accepted by the companion's /reply contract.
   var UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   var BASE64URL_ID = /^[A-Za-z0-9_-]{16,128}$/;
@@ -127,6 +130,7 @@
     'unrecognized-data-id-row': 'A visible row has an unrecognised identifier. Recipient cannot be verified.',
     'paused': 'Auto-reply is disabled. Press F8 or Enable to start.',
     'availability-note-not-set': 'The availability note is not configured.',
+    'batch-delay-out-of-range': 'Delay must be a whole number of seconds between 0 and 300.',
     'pairing-secret-not-set': 'Set the companion pairing secret first.',
     'user-typing': 'You are typing or composing; the reply was cancelled.',
     'draft-in-composer': 'There is a draft in the composer; nothing was sent.',
@@ -221,6 +225,12 @@
     gmSet(AVAILABILITY_KEY, note);
     return note;
   }
+  // Whole seconds only; corrupt GM values fall back to immediate sending.
+  function readBatchDelay() {
+    var value = Number(gmGet(BATCH_DELAY_KEY, DEFAULT_BATCH_DELAY));
+    if (!Number.isInteger(value) || value < 0 || value > MAX_BATCH_DELAY) return DEFAULT_BATCH_DELAY;
+    return value;
+  }
   function reasonText(code) { return REASON_TEXT[code] || String(code || ''); }
   function makeBeforeInput(inputType, data) {
     var init = { bubbles: true, cancelable: true, inputType: inputType, data: data };
@@ -250,6 +260,8 @@
     effort: String(gmGet(EFFORT_KEY, '') || ''),
     provider: String(gmGet(PROVIDER_KEY, '') || ''),
     conversationId: '', // opaque, local-only binding; never rendered or sent raw
+    batchDelaySeconds: readBatchDelay(),
+    batch: null, // {token, conversationId, texts, timer}: one fixed window
     modelMeta: {},
     modelsUnavailable: false,
     modelsError: '',
@@ -1188,12 +1200,22 @@
     return true;
   }
 
+  function discardBatch() {
+    var current = state.batch;
+    state.batch = null;
+    if (current && current.timer) {
+      try { clearTimeout(current.timer); } catch (e) { /* noop */ }
+    }
+    return !!current;
+  }
+
   function cancelPending(reason) {
     state.epoch += 1;
+    discardBatch();
     removeTestRow('');
     var pending = state.pending;
+    stopTimer(); // clear the request timeout while the timer is still reachable
     state.pending = null;
-    stopTimer();
     state.queue.length = 0;
     state.queueOverflow = false;
     if (pending && pending.request && typeof pending.request.abort === 'function') {
@@ -1284,6 +1306,21 @@
     return disable();
   }
   var togglePause = toggleEnabled; // legacy alias for the one-key toggle
+
+  function setBatchDelay(value) {
+    var seconds = Number(value);
+    if (!Number.isInteger(seconds) || seconds < 0 || seconds > MAX_BATCH_DELAY) {
+      state.lastError = 'batch-delay-out-of-range';
+      render();
+      return false;
+    }
+    gmSet(BATCH_DELAY_KEY, seconds);
+    discardBatch();
+    state.batchDelaySeconds = seconds;
+    state.lastError = '';
+    render();
+    return true;
+  }
 
   function setAvailability(text) {
     var value = String(text == null ? '' : text).trim();
@@ -1405,8 +1442,11 @@
   }
 
   // Only non-default selections are sent, and never when the catalog failed.
-  function buildReplyPayload(message) {
-    var payload = { message: message, availability: state.availability };
+  // An array becomes `messages` (a batch); a string stays the legacy `message`.
+  function buildReplyPayload(message, conversationId) {
+    var payload = { availability: state.availability };
+    if (Array.isArray(message)) payload.messages = message.slice(0, MAX_QUEUE);
+    else payload.message = message;
     if (!state.modelsUnavailable) {
       if (state.model) {
         payload.model = state.model;
@@ -1415,9 +1455,8 @@
       if (state.effort) payload.effort = state.effort;
     }
     // No name, phone number, JID or internal key ever enters the payload.
-    if (state.conversationId && validConversationId(state.conversationId)) {
-      payload.conversationId = state.conversationId;
-    }
+    var cid = typeof conversationId === 'string' ? conversationId : state.conversationId;
+    if (cid && validConversationId(cid)) payload.conversationId = cid;
     return payload;
   }
 
@@ -1440,7 +1479,7 @@
   function notifyComposerActivity(value) {
     if (state.programmaticInsert) return;
     state.userTyping = (typeof value === 'string') ? value.trim().length > 0 : !!value;
-    if (state.userTyping && state.pending) cancelPending('user-typing');
+    if (state.userTyping && (state.pending || state.batch)) cancelPending('user-typing');
     else render();
   }
   function notifyComposition(phase) {
@@ -1534,8 +1573,8 @@
 
   function finishPending(reason) {
     removeTestRow('');
-    state.pending = null;
     stopTimer();
+    state.pending = null;
     if (reason) state.lastCancelReason = reason;
     render();
     pumpQueue();
@@ -1736,7 +1775,12 @@
   function pumpQueue() {
     if (state.pending || state.paused || !state.queue.length) return;
     if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
-    startGeneration(state.queue.shift());
+    var item = state.queue.shift();
+    if (item && !Array.isArray(item) && Array.isArray(item.texts)) {
+      startGeneration(item.texts, item.conversationId);
+    } else {
+      startGeneration(item);
+    }
   }
 
   function enqueue(message) {
@@ -1750,9 +1794,47 @@
     pumpQueue();
   }
 
-  function startGeneration(message) {
+  // Fixed window: the timer begins with the FIRST buffered message and is
+  // never reset by later arrivals. The key is the active opaque id only.
+  // `direct` is reserved for the self-test row, which never waits.
+  function enqueueMessage(text, conversationId, direct) {
+    var value = typeof text === 'string' ? text.trim() : '';
+    if (!value) return false;
+    if (direct || state.batchDelaySeconds <= 0) {
+      enqueue(value);
+      return true;
+    }
+    var cid = typeof conversationId === 'string' && validConversationId(conversationId)
+      ? conversationId : state.conversationId;
+    if (!state.batch || state.batch.conversationId !== cid) {
+      discardBatch();
+      var current = { token: ++state.epoch, conversationId: cid, texts: [], timer: null };
+      state.batch = current;
+      current.timer = setTimeout(function () { flushBatch(current.token); }, state.batchDelaySeconds * 1000);
+    }
+    state.batch.texts.push(value);
+    // Never exceed the companion's 20-text batch contract.
+    if (state.batch.texts.length >= MAX_QUEUE) flushBatch(state.batch.token);
+    return true;
+  }
+
+  function flushBatch(token) {
+    var current = state.batch;
+    if (!current || current.token !== token) return false;
+    state.batch = null;
+    if (current.timer) {
+      try { clearTimeout(current.timer); } catch (e) { /* noop */ }
+    }
+    var texts = current.texts.slice();
+    if (!texts.length) return false;
+    state.queue.push({ texts: texts, conversationId: current.conversationId });
+    pumpQueue();
+    return true;
+  }
+
+  function startGeneration(message, conversationId) {
     var token = ++state.epoch;
-    var payload = buildReplyPayload(message);
+    var payload = buildReplyPayload(message, conversationId);
     var request;
     try {
       request = GM_xmlhttpRequest({
@@ -1837,7 +1919,7 @@
     }
     state.processed.add(row.id); // only once the row is fully eligible
     trimProcessed();
-    enqueue(row.text.trim());
+    enqueueMessage(row.text.trim(), state.conversationId, isTestFresh(row));
     return null;
   }
 
@@ -1908,7 +1990,7 @@
       markAndRebaseline(ids);
       for (var c = 0; c < freshCandidates.length; c++) {
         state.gapSeen.add(freshCandidates[c].id);
-        enqueue(freshCandidates[c].text.trim());
+        enqueueMessage(freshCandidates[c].text.trim(), state.conversationId, isTestFresh(freshCandidates[c]));
       }
       if (!state.pending && state.queue.length) pumpQueue();
       render();
@@ -1949,7 +2031,8 @@
     return !!(target && (
       (els.secretInput && target === els.secretInput) ||
       (els.modelSelect && target === els.modelSelect) ||
-      (els.effortSelect && target === els.effortSelect)
+      (els.effortSelect && target === els.effortSelect) ||
+      (els.batchInput && target === els.batchInput)
     ));
   }
   function onKey(event) {
@@ -2284,6 +2367,14 @@
     els.secretWrap = els.secretField.wrap;
     els.secretInput = els.secretField.input;
 
+    els.batchField = addField(panel, 'Delay (seconds)', 'number', 'Save settings',
+      function (value) { setBatchDelay(value); });
+    els.batchWrap = els.batchField.wrap;
+    els.batchInput = els.batchField.input;
+    els.batchInput.setAttribute('min', '0');
+    els.batchInput.setAttribute('max', '300');
+    els.batchInput.value = String(state.batchDelaySeconds);
+
     els.disclosureButton = addButton(panel, 'Model & effort', 'models', 'waar-pill waar-disclosure',
       'Choose an optional companion model and effort');
     var subPanel = document.createElement('div');
@@ -2377,6 +2468,9 @@
     togglePause: togglePause,
     sendTestMessage: sendTestMessage,
     setAvailability: setAvailability,
+    setBatchDelay: setBatchDelay,
+    enqueueMessage: enqueueMessage,
+    flushBatch: flushBatch,
     setSecret: setSecret,
     saveSecret: setSecret,
     promptForSecret: promptForSecret,

@@ -105,6 +105,11 @@ export const LIMITS = Object.freeze({
   catalogTimeoutMs: 8_000,
   maxConcurrentInference: 1,
   maxPendingInference: 2,
+  // Batched /reply bodies: 1-20 incoming texts, 1-1000 code points each,
+  // 8000 code points in total. The single-message cap stays 4000.
+  maxMessages: 20,
+  maxBatchMessageChars: 1000,
+  maxBatchTotalChars: 8000,
 });
 
 // The userscript supplies a free-form, user-authored availability note (1-500
@@ -183,6 +188,30 @@ export async function readPersonality(dir, fsImpl = fsp) {
   }
 }
 
+/**
+ * Physical seeding: on first run, copy the shipped default personality into
+ * the config dir so the user can edit a real file. Best-effort only: an
+ * unwritable dir keeps the built-in fallback in readPersonality. This is
+ * deliberately separate from readPersonality so read counts stay predictable.
+ */
+export async function seedPersonalityConfig(dir, fsImpl = fsp) {
+  try {
+    const target = path.join(dir, PERSONALITY_FILE);
+    try {
+      await fsImpl.readFile(target, 'utf8');
+      return false; // existing file (even an odd one) belongs to the user
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') return false;
+    }
+    await fsImpl.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fsImpl.writeFile(target, DEFAULT_PERSONALITY, { mode: 0o600 });
+    try { await fsImpl.chmod(target, 0o600); } catch { /* best effort */ }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Local sessions are keyed ONLY by an opaque conversationId (never by a name,
 // phone number, JID or other recipient metadata). SIWC has no server-side
 // session, so everything here is a local snapshot.
@@ -214,6 +243,24 @@ export async function getOrCreateSession(conversationId, dir = defaultConfigDir(
     session.personality = DEFAULT_PERSONALITY;
   }
   return session;
+}
+
+/**
+ * The session owns the live history array. The owning storage instance is
+ * tracked so a new companion instance (and therefore a fresh in-memory store
+ * in tests) cannot inherit another instance's turns; an explicit reassignment
+ * of `session.history` by a caller is respected.
+ */
+async function sessionHistory(session, conversationId, storage) {
+  if (!isValidConversationId(conversationId)) return [];
+  if (session._historySource !== storage) {
+    session.history = await loadHistory(storage, conversationId);
+    session._historyRef = session.history;
+    session._historySource = storage;
+  } else if (session.history !== session._historyRef) {
+    session._historyRef = session.history;
+  }
+  return session.history;
 }
 
 const PUBLIC_ERRORS = Object.freeze({
@@ -413,14 +460,25 @@ export function splitReply(text, splitCount = 1) {
   return { reply: parts.join(' '), parts };
 }
 
-export function buildInferenceBody({ message, availability, instructions, history, splitCount }, model, limits = LIMITS, effort) {
-  if (typeof message !== 'string' || charCount(message) > limits.maxMessageChars) {
+export function buildInferenceBody({ message, messages, availability, instructions, history, splitCount }, model, limits = LIMITS, effort) {
+  const batched = Array.isArray(messages);
+  const texts = batched ? messages : [message];
+  if (!texts.length || texts.length > (limits.maxMessages ?? LIMITS.maxMessages)) {
     throw new CompanionError('malformed_request');
   }
-  // Neutralize a forged delimiter so the untrusted text stays inside the tags.
-  const safeMessage = message.replace(/<\/?incoming_message>/gi, '[tag]');
+  const perText = batched ? (limits.maxBatchMessageChars ?? LIMITS.maxBatchMessageChars) : limits.maxMessageChars;
+  let incomingChars = 0;
+  for (const text of texts) {
+    if (typeof text !== 'string' || !text.trim() || charCount(text) > perText) {
+      throw new CompanionError('malformed_request');
+    }
+    incomingChars += charCount(text);
+  }
+  if (batched && incomingChars > (limits.maxBatchTotalChars ?? LIMITS.maxBatchTotalChars)) {
+    throw new CompanionError('malformed_request');
+  }
   const input = [];
-  // Prior turns come strictly before the new message. Earlier user turns are
+  // Prior turns come strictly before the new message(s). Earlier user turns are
   // untrusted data too, so label them and neutralize forged delimiters; prior
   // assistant turns are plain assistant content.
   for (const turn of boundedHistory(history)) {
@@ -431,8 +489,11 @@ export function buildInferenceBody({ message, availability, instructions, histor
       input.push({ role: 'assistant', content: turn.content });
     }
   }
-  // The incoming message is always the LAST user item, wrapped as today.
-  input.push({ role: 'user', content: `<incoming_message>${safeMessage}</incoming_message>` });
+  // Every freshly ingested text is its own untrusted user item, in input order.
+  for (const text of texts) {
+    const safe = text.replace(/<\/?incoming_message>/gi, '[tag]');
+    input.push({ role: 'user', content: `<incoming_message>${safe}</incoming_message>` });
+  }
   const body = {
     model,
     instructions: typeof instructions === 'string' ? instructions : buildInstructions(availability, undefined, splitCount),
@@ -455,22 +516,53 @@ export function buildInferenceBody({ message, availability, instructions, histor
 
 // Exact whitelist for POST /reply. Semantic validation of provider/model/effort
 // happens against the registry + catalog in the HTTP layer.
-const REPLY_KEYS = new Set(['message', 'availability', 'provider', 'model', 'effort', 'conversationId']);
+const REPLY_KEYS = new Set([
+  'message', 'availability', 'messages', 'splitCount', 'provider', 'model', 'effort', 'conversationId',
+]);
 
 export function validateReplyBody(value, limits = LIMITS) {
   if (!isObject(value)) return { ok: false };
   const keys = Object.keys(value);
   if (keys.length < 2 || keys.length > REPLY_KEYS.size ||
-      !keys.includes('message') || !keys.includes('availability') ||
+      !keys.includes('availability') ||
       keys.some((key) => !REPLY_KEYS.has(key))) return { ok: false };
-  const { message, availability } = value;
-  if (typeof message !== 'string' || !message.trim() || charCount(message) > limits.maxMessageChars) return { ok: false };
+  const hasMessage = Object.hasOwn(value, 'message');
+  const hasMessages = Object.hasOwn(value, 'messages');
+  if (hasMessage === hasMessages) return { ok: false }; // exactly one of them
+  const { availability } = value;
   if (typeof availability !== 'string') return { ok: false };
   const note = availability.trim();
   const maxNote = limits.maxAvailabilityChars ?? MAX_AVAILABILITY_CHARS;
   if (charCount(note) < 1 || charCount(note) > maxNote) return { ok: false };
   // Old two-key bodies still normalize to exactly {message, availability}.
-  const out = { message, availability: note };
+  const out = { availability: note };
+  if (hasMessage) {
+    const { message } = value;
+    if (typeof message !== 'string' || !message.trim() || charCount(message) > limits.maxMessageChars) return { ok: false };
+    out.message = message;
+  } else {
+    const { messages } = value;
+    const maxMessages = limits.maxMessages ?? LIMITS.maxMessages;
+    const maxChars = limits.maxBatchMessageChars ?? LIMITS.maxBatchMessageChars;
+    const maxTotal = limits.maxBatchTotalChars ?? LIMITS.maxBatchTotalChars;
+    if (!Array.isArray(messages) || messages.length < 1 || messages.length > maxMessages) return { ok: false };
+    let total = 0;
+    const clean = [];
+    for (const text of messages) {
+      if (typeof text !== 'string' || !text.trim()) return { ok: false };
+      const size = charCount(text);
+      if (size > maxChars) return { ok: false };
+      total += size;
+      if (total > maxTotal) return { ok: false };
+      clean.push(text);
+    }
+    out.messages = clean;
+  }
+  if (Object.hasOwn(value, 'splitCount')) {
+    const splitCount = value.splitCount;
+    if (!Number.isInteger(splitCount) || splitCount < 1 || splitCount > 3) return { ok: false };
+    out.splitCount = splitCount;
+  }
   if (Object.hasOwn(value, 'provider')) {
     if (typeof value.provider !== 'string' || !value.provider.trim() || value.provider.length > 100) return { ok: false };
     out.provider = value.provider;
@@ -864,8 +956,8 @@ export function createProviderClient(options = {}) {
     return models;
   }
 
-  async function streamResponse(accessToken, { model, instructions, message, effort, history }, { signal, limits = LIMITS } = {}) {
-    const body = buildInferenceBody({ message, instructions, history }, model, limits, effort);
+  async function streamResponse(accessToken, { model, instructions, message, messages, effort, history, splitCount }, { signal, limits = LIMITS } = {}) {
+    const body = buildInferenceBody({ message, messages, instructions, history, splitCount }, model, limits, effort);
     let res;
     try {
       res = await fetchWithTimeout(fetchImpl, responsesUrl, {
@@ -1078,6 +1170,9 @@ export function createCompanion(options = {}) {
   let pairingSecret = hasInjectedSecret ? injectedSecret : null;
 
   const ready = (async () => {
+    // First run only: materialize personality.cfg for the user to edit. Any
+    // problem here is swallowed so inference can still use the built-in copy.
+    await seedPersonalityConfig(configDir, fsImpl);
     if (hasInjectedSecret) {
       if (persistPairing === true) await storage.set(PAIRING_FILE, pairingFileValue(injectedSecret));
       return;
@@ -1196,7 +1291,7 @@ export function createCompanion(options = {}) {
     return { conn: next, token: next.accessToken };
   }
 
-  async function infer({ message, availability, provider: providerId, model, effort, conversationId }, signal) {
+  async function infer({ message, messages, availability, splitCount, provider: providerId, model, effort, conversationId }, signal) {
     const selectedProvider = providerId ?? defaultProviderId;
     if (!providers[selectedProvider]) throw new CompanionError('invalid_model_selection');
     const client = clientFor(selectedProvider);
@@ -1249,14 +1344,17 @@ export function createCompanion(options = {}) {
     session.model = chosen;
     session.effort = effectiveEffort;
 
-    // A valid opaque id loads this conversation's bounded history as context.
-    // Old two-key bodies (no conversationId) stay single-turn with empty history.
-    const history = isValidConversationId(conversationId) ? await loadHistory(storage, conversationId) : [];
+    // The session owns this conversation's bounded, cached history. Old
+    // two-key bodies (no conversationId) stay single-turn with empty history.
+    const history = await sessionHistory(session, conversationId, storage);
     return client.streamResponse(token, {
       model: chosen,
-      instructions: buildInstructions(availability, session.personality),
+      instructions: buildInstructions(availability, session.personality, splitCount),
       message,
-      history,
+      ...(messages ? { messages: messages.slice() } : {}),
+      // Snapshot: the session array is mutated by the persistence step after
+      // the reply, and the provider must see exactly the context used now.
+      history: history.slice(),
       ...(effectiveEffort ? { effort: effectiveEffort } : {}),
     }, { signal, limits });
   }
@@ -1393,19 +1491,22 @@ export function createCompanion(options = {}) {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(limits.inferenceTimeoutMs)]);
       const reply = await infer(validated.value, signal);
       if (!isDisconnected()) {
-        const { conversationId, message } = validated.value;
+        const { conversationId, message, messages } = validated.value;
         // Persist ONLY after a successful, non-empty reply for a valid opaque
-        // id. Never on failure/abort/invalid reply. Local memory is best-effort
-        // and contains no recipient metadata; failures never block the reply
-        // and are never logged (content/ids stay out of logs).
+        // id. Never on failure/abort/invalid reply. Batched texts become one
+        // user turn each, in arrival order, followed by one assistant turn;
+        // the whole updated history is written once. Local memory is
+        // best-effort and contains no recipient metadata; failures never block
+        // the reply and are never logged (content/ids stay out of logs).
         if (isValidConversationId(conversationId) && typeof reply === 'string' && reply.trim()) {
           try {
-            const prior = await loadHistory(storage, conversationId);
-            await saveHistory(storage, conversationId, [
-              ...prior,
-              { role: 'user', content: message },
-              { role: 'assistant', content: reply },
-            ]);
+            const session = await getOrCreateSession(conversationId, configDir, fsImpl);
+            const history = await sessionHistory(session, conversationId, storage);
+            const incoming = Array.isArray(messages)
+              ? messages.map((text) => ({ role: 'user', content: text }))
+              : [{ role: 'user', content: message }];
+            history.push(...incoming, { role: 'assistant', content: reply });
+            await saveHistory(storage, conversationId, history);
           } catch { /* best-effort: the reply is still delivered */ }
         }
         send(200, { reply });

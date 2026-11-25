@@ -196,6 +196,34 @@ function nodesWithClass(root, name) {
 function allText(node) {
   return String(node.textContent || '') + (node.children || []).map(allText).join('');
 }
+// Controllable timers for batch-window tests. The legacy harness keeps its
+// no-op timer stub so all pre-existing tests behave exactly as before.
+function makeFakeTimers() {
+  let seq = 0;
+  const pending = new Map();
+  return {
+    setTimeout(fn, ms) { const id = ++seq; pending.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { pending.delete(id); },
+    ids() { return Array.from(pending.keys()); },
+    delayOf(id) { return pending.get(id)?.ms; },
+    fire(id) {
+      const entry = pending.get(id);
+      if (!entry) return false;
+      pending.delete(id);
+      entry.fn();
+      return true;
+    },
+    fireWhere(predicate) {
+      const found = Array.from(pending.entries()).find(([id, e]) => predicate(id, e.ms));
+      return found ? this.fire(found[0]) : false;
+    }
+  };
+}
+function batchTimer(timers) {
+  const found = timers.ids().filter((id) => timers.delayOf(id) === 60000);
+  assert.equal(found.length, 1, 'exactly one 60s batch timer is pending');
+  return found[0];
+}
 function finishWait(h) { if (h.fixture && h.fixture.footerWatch) h.fixture.footerWatch(); }
 function sendOnce(h) {
   h.api.enable();
@@ -251,6 +279,7 @@ function makeHarness(options = {}) {
   const modelRequests = [];
   const gmValues = new Map(options.gmValues || []);
   const prompts = [];
+  const timers = options.timers || null;
   let api;
 
   const adapter = {
@@ -312,7 +341,9 @@ function makeHarness(options = {}) {
 
   const sandbox = {
     console: { log() {}, warn() {}, error() {}, info() {} },
-    setTimeout: () => 1, clearTimeout() {}, Event: FakeEvent, InputEvent: InputEventStub,
+    setTimeout: timers ? timers.setTimeout : () => 1,
+    clearTimeout: timers ? timers.clearTimeout : () => {},
+    Event: FakeEvent, InputEvent: InputEventStub,
     MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
     location: { protocol: 'https:', hostname: 'web.whatsapp.com', href: 'https://web.whatsapp.com/', origin: 'https://web.whatsapp.com' },
     document: {
@@ -334,7 +365,7 @@ function makeHarness(options = {}) {
   vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
   if (!api) throw new Error('no test hook');
   api.dom = adapter;
-  return { api, fixture, requests, modelRequests, gmValues, prompts, number, jid, firstId };
+  return { api, fixture, requests, modelRequests, gmValues, prompts, timers, number, jid, firstId };
 }
 
 // ---------------------------------------------------------------------------
@@ -447,10 +478,13 @@ function makeBrowserHarness(options = {}) {
   const modelRequests = [];
   const gmValues = new Map(options.gmValues || []);
   const browserObservers = [];
+  const timers = options.timers || null;
   let api;
   const sandbox = {
     console: { log() {}, warn() {}, error() {}, info() {} },
-    setTimeout: () => 1, clearTimeout() {}, Event: FakeEvent, InputEvent: InputEventStub,
+    setTimeout: timers ? timers.setTimeout : () => 1,
+    clearTimeout: timers ? timers.clearTimeout : () => {},
+    Event: FakeEvent, InputEvent: InputEventStub,
     MutationObserver: class {
       constructor(callback) { this.callback = callback; browserObservers.push(this); }
       observe() {} disconnect() {} takeRecords() { return []; }
@@ -481,7 +515,7 @@ function makeBrowserHarness(options = {}) {
   vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
   if (!api) throw new Error('browser harness: no hook');
   return {
-    api, requests, modelRequests, gmValues, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
+    api, requests, modelRequests, gmValues, timers, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
     triggerObserver: () => browserObservers.slice().forEach((observer) => {
       if (observer.callback) observer.callback([]);
     }),
@@ -1518,13 +1552,14 @@ test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI 
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   const buttons = panel.querySelectorAll('button');
   assert.deepEqual(buttons.map((b) => b.textContent), [
-    'Enable for this contact', 'Disable', 'Test Mesajı Yolla', 'Save secret', 'Model & effort', 'Close'
+    'Enable for this contact', 'Disable', 'Test Mesajı Yolla', 'Save secret', 'Save settings', 'Model & effort', 'Close'
   ]);
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
   const inputs = panel.querySelectorAll('input');
-  assert.equal(inputs.length, 1, 'only the pairing-secret field remains');
+  assert.equal(inputs.length, 2, 'pairing-secret and batch-delay fields');
   assert.equal(inputs[0].type, 'password');
+  assert.equal(inputs[1].type, 'number');
   assert.equal(panel.querySelectorAll('select').length, 2, 'Model and Effort selects');
   assert.equal(nodesWithClass(panel, 'waar-preview').length, 0, 'no preview box');
   assert.equal(nodesWithClass(panel, 'waar-mode').length, 0, 'no mode buttons');
@@ -2596,4 +2631,170 @@ test('self-test payload carries no raw name, phone number or JID (browser DOM)',
   for (const secret of ['Waffle', h.jid, '14155550100', 'c.us', 'selectedName', 'testRowId']) {
     assert.equal(json.includes(secret), false, `${secret} must not appear in the payload`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Task 2: fixed batch window. Timers are controlled explicitly here; all
+// pre-existing tests keep the original no-op timer stub and default delay 0.
+// ---------------------------------------------------------------------------
+
+test('batch: three messages inside a 60s window produce one ordered POST; chat switch discards them', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({
+    timers,
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.state.batchDelaySeconds, 60);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'bir'));
+  h.api.scan();
+  const firstTimer = batchTimer(timers);
+  assert.equal(h.requests.length, 0, 'no POST before the window elapses');
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M2`, 'iki'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M3`, 'üç'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'still no POST before the timer');
+  assert.equal(batchTimer(timers), firstTimer, 'later messages never reset the window');
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['bir', 'iki', 'üç']);
+
+  assert.equal(timers.fire(firstTimer), true);
+  assert.equal(h.requests.length, 1, 'exactly one /reply POST');
+  const payload = JSON.parse(h.requests[0].details.data);
+  assert.deepEqual(payload.messages, ['bir', 'iki', 'üç']);
+  assert.equal(Object.hasOwn(payload, 'message'), false);
+  assert.equal(payload.conversationId, h.api.state.conversationId);
+  assert.equal(h.api.state.batch, null, 'buffer cleared after flush');
+
+  // A second window starts at the next message, independent of the first.
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M4`, 'dört'));
+  h.api.scan();
+  assert.equal(batchTimer(timers) === firstTimer, false);
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['dört']);
+  h.fixture.chatRowKey = 'chat-row-B';
+  h.fixture.headerEl = { id: 'header-B' };
+  h.api.detectTransition();
+  assert.equal(h.api.state.batch, null, 'chat switch discards the whole buffer');
+  assert.equal(timers.ids().length, 0, 'the cancelled window has no timer left');
+  assert.equal(h.requests.length, 1, 'no POST for discarded messages');
+});
+
+test('batch: the same data-id redrawn twice buffers only one message (browser DOM)', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.api.state.baselineAt = Date.now() - 120000;
+  const id = `false_${h.jid}_REDRAW1`;
+  h.addRow(id, 'tek mesaj', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  h.triggerObserver(); // same data-id is rendered again
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['tek mesaj'], 'redraw dedupe still applies');
+  assert.equal(timers.fire(batchTimer(timers)), true);
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(payloadOf(h).messages, ['tek mesaj']);
+});
+
+test('batch: the self-test button bypasses batching and sends a single message immediately', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  trustedClick(testButton(h));
+  assert.equal(h.requests.length, 1, 'self-test posts without waiting for the window');
+  assert.equal(h.api.state.batch, null, 'self-test never enters the batch buffer');
+  assert.deepEqual(Object.keys(payloadOf(h)).sort(), ['availability', 'conversationId', 'message']);
+  assert.equal(payloadOf(h).message, 'Merhaba nasılsınız?');
+  assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 60000).length, 0);
+});
+
+test('batch: typing, disable, identity failure and model/effort changes clear the buffer', () => {
+  function armed() {
+    const timers = makeFakeTimers();
+    const h = makeHarness({
+      timers,
+      gmValues: [['waar.batchDelaySeconds', 60]],
+      crypto: { randomUUID: () => TEST_UUID },
+    });
+    configure(h);
+    assert.equal(h.api.enable(), true);
+    armFreshness(h);
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_BUFFER${armed.count++}`, 'buffer'));
+    h.api.scan();
+    assert.deepEqual(Array.from(h.api.state.batch.texts), ['buffer']);
+    return { h, timers };
+  }
+  armed.count = 0;
+
+  let ctx = armed();
+  ctx.h.api.notifyComposerActivity('draft');
+  assert.equal(ctx.h.api.state.batch, null);
+  assert.equal(ctx.timers.ids().length, 0);
+  assert.equal(ctx.h.requests.length, 0);
+
+  ctx = armed();
+  ctx.h.api.notifyComposerActivity('');
+  ctx.h.api.onModelChange();
+  assert.equal(ctx.h.api.state.batch, null);
+  assert.equal(ctx.timers.ids().length, 0);
+  assert.equal(ctx.h.requests.length, 0);
+
+  ctx = armed();
+  ctx.h.api.onEffortChange();
+  assert.equal(ctx.h.api.state.batch, null);
+  assert.equal(ctx.timers.ids().length, 0);
+  assert.equal(ctx.h.requests.length, 0);
+
+  ctx = armed();
+  ctx.h.api.disable();
+  assert.equal(ctx.h.api.state.batch, null);
+  assert.equal(ctx.timers.ids().length, 0);
+  assert.equal(ctx.h.requests.length, 0);
+
+  ctx = armed();
+  ctx.h.fixture.paneKey = 'pane-C';
+  ctx.h.api.scan(); // identity re-check fails closed
+  assert.equal(ctx.h.api.state.batch, null);
+  assert.equal(ctx.timers.ids().length, 0);
+  assert.equal(ctx.h.requests.length, 0);
+});
+
+test('batch: panel exposes Delay (seconds) with 0-300 bounds and a Save settings button', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const label = panel.querySelectorAll('label').find((l) => String(l.textContent).includes('Delay (seconds)'));
+  assert.ok(label, 'the delay label exists in the panel');
+  const input = label.querySelectorAll('input')[0];
+  assert.ok(input, 'a numeric input is attached to the label');
+  assert.equal(input.type, 'number');
+  assert.equal(input.getAttribute('min'), '0');
+  assert.equal(input.getAttribute('max'), '300');
+  const save = panel.querySelectorAll('button').find((b) => b.textContent === 'Save settings');
+  assert.ok(save, 'the Save settings button exists');
+
+  input.value = '60';
+  trustedClick(save);
+  assert.equal(h.gmValues.get('waar.batchDelaySeconds'), 60);
+  assert.equal(h.api.state.batchDelaySeconds, 60);
+
+  input.value = '301';
+  trustedClick(save);
+  assert.equal(h.api.state.batchDelaySeconds, 60, 'out-of-range values are rejected');
+  assert.match(h.api.state.lastError, /batch-delay/);
 });
