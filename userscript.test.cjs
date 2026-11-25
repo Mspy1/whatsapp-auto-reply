@@ -1563,10 +1563,13 @@ test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI 
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
   const inputs = panel.querySelectorAll('input');
-  assert.equal(inputs.length, 3, 'pairing-secret, batch-delay and parts fields');
+  assert.equal(inputs.length, 4, 'pairing-secret, batch-delay, parts and catch-up checkbox');
   assert.equal(inputs[0].type, 'password');
   assert.equal(inputs[1].type, 'number');
   assert.equal(inputs[2].type, 'number');
+  assert.equal(inputs[3].type, 'checkbox', 'Respond to last message sent is a real checkbox');
+  assert.equal(inputs[3].parentElement.textContent, 'Respond to last message sent');
+  assert.equal(inputs[3].checked, false, 'the catch-up preference defaults to off');
   assert.equal(panel.querySelectorAll('select').length, 2, 'Model and Effort selects');
   assert.equal(nodesWithClass(panel, 'waar-preview').length, 0, 'no preview box');
   assert.equal(nodesWithClass(panel, 'waar-mode').length, 0, 'no mode buttons');
@@ -4030,4 +4033,164 @@ test('task 8: structured identity details stay out of every status line', () => 
   assert.match(status(), /Stopped:/);
   assert.doesNotMatch(status(), /selected-chat-row-mismatch|header=|Başka Kişi|titles=/);
   assert.equal(h.api.state.lastCancelReason, dynamic, 'the raw code stays in state only');
+});
+
+// ---------------------------------------------------------------------------
+// Task 9: respond-to-last-message checkbox (enable-time catch-up)
+// ---------------------------------------------------------------------------
+
+function catchUpCheckbox(h) {
+  return settingsPanelOf(h).querySelectorAll('input').find((i) => i.type === 'checkbox');
+}
+function visibleStatus(h) {
+  return h.body.querySelectorAll('.waar-status')[0].textContent;
+}
+
+test('task 9: default off sends nothing; checked Enable queues one stale tail row', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  const tail = `false_${h.jid}_TAIL9A`;
+  h.addRow(tail, 'son mesaj', { timeISO: isoAgo(3600000) }); // deliberately stale
+
+  assert.equal(h.api.state.respondToLast, false, 'the preference defaults to false');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.requests.length, 0, 'an unchecked Enable never catches up');
+  h.api.disable();
+
+  h.api.setRespondToLast(true);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.requests.length, 1, 'exactly one catch-up candidate');
+  const payload = payloadOf(h);
+  assert.equal(payload.message, 'son mesaj');
+  assert.equal(Object.hasOwn(payload, 'testOnly'), false, 'catch-up is a real message');
+  assert.match(visibleStatus(h), /Replying to the last message\./);
+  assert.doesNotMatch(visibleStatus(h), /son mesaj/, 'row text stays out of the status');
+});
+
+test('task 9: an answered tail reports safety and never walks further back', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  h.addRow(`false_${h.jid}_IN`, 'selam', { timeISO: isoAgo(3600000) });
+  h.addRow(`true_${h.jid}_OUT`, 'gönderildi', { fromMe: true, timeISO: isoAgo(3600000) });
+  h.api.setRespondToLast(true);
+  assert.equal(h.api.enable(), true);
+
+  assert.equal(h.requests.length, 0, 'the later outgoing row means already answered');
+  assert.match(visibleStatus(h), /already answered/i);
+  assert.doesNotMatch(visibleStatus(h), /selam|gönderildi/, 'no row text in the panel');
+});
+
+test('task 9: media and unstamped tails report a safe status without enqueuing', () => {
+  for (const variant of ['media', 'unstamped']) {
+    const h = makeBrowserHarness();
+    configure(h);
+    h.addRow(`false_${h.jid}_IN`, 'selam', { timeISO: isoAgo(3600000) });
+    if (variant === 'media') {
+      h.addRow(`false_${h.jid}_MEDIA`, null, { timeISO: isoAgo(3600000) });
+    } else {
+      h.addRow(`false_${h.jid}_UNKNOWN`, 'bilinmeyen', { noDirection: true, timeISO: isoAgo(3600000) });
+    }
+    h.api.setRespondToLast(true);
+    assert.equal(h.api.enable(), true, `${variant} tail must not break Enable`);
+    assert.equal(h.requests.length, 0, `${variant} tail is not a candidate`);
+    assert.match(visibleStatus(h), /could not be verified/i);
+    assert.doesNotMatch(visibleStatus(h), /ambiguous|unstamped|fresh-row/, 'no raw code leaks');
+  }
+});
+
+test('task 9: groups and unverified chats never run catch-up', () => {
+  const group = makeBrowserHarness({ header: 'Ekip' });
+  group.infoButton.setAttribute('aria-label', 'Grup bilgisi');
+  group.infoButton.setAttribute('title', 'Grup bilgisi');
+  group.addRow(`false_${group.jid}_G`, 'merhaba', { timeISO: isoAgo(3600000) });
+  configure(group);
+  group.api.setRespondToLast(true);
+  assert.equal(group.api.enable(), false);
+  assert.equal(group.requests.length, 0);
+  assert.equal(group.api.state.catchUpStatus, '');
+  assert.match(group.api.state.lastError, /group/i);
+
+  const unverified = makeHarness({ header: 'Alice Smith' });
+  unverified.api.setRespondToLast(true);
+  assert.equal(unverified.api.enable(), false);
+  assert.equal(unverified.requests.length, 0);
+  assert.equal(unverified.api.state.catchUpStatus, '');
+});
+
+test('task 9: redraw and re-Enable dedupe by rendered data-id', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  const tail = `false_${h.jid}_TAIL9E`;
+  h.addRow(tail, 'son mesaj', { timeISO: isoAgo(3600000) });
+  h.api.setRespondToLast(true);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.requests.length, 1);
+
+  const row = h.list.querySelectorAll('[data-id]').find((el) => el.getAttribute('data-id') === tail);
+  assert.ok(row, 'the catch-up row is rendered');
+  h.list.removeChild(row);
+  h.addRow(tail, 'son mesaj', { timeISO: isoAgo(3600000) }); // same data-id redrawn
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a redraw is not answered twice');
+
+  h.api.enable(); // re-Enable re-evaluates the same tail
+  assert.equal(h.requests.length, 1, 're-enabling dedupes the same data-id');
+  assert.match(visibleStatus(h), /already queued/i);
+});
+
+test('task 9: checkbox persists, mirrors stored values, and unchecking does not cancel a reply', () => {
+  const h = makeBrowserHarness({ gmValues: [['waar.respondToLast', true]] });
+  assert.equal(h.api.state.respondToLast, true, 'a stored true is loaded');
+  const input = catchUpCheckbox(h);
+  assert.ok(input, 'the settings checkbox exists');
+  assert.equal(input.checked, true, 'the checkbox mirrors the stored value');
+
+  input.checked = false;
+  input.dispatchEvent({ type: 'change', isTrusted: true });
+  assert.equal(h.api.state.respondToLast, false);
+  assert.equal(h.gmValues.get('waar.respondToLast'), false);
+  h.api.setRespondToLast(true);
+  assert.equal(input.checked, true, 'programmatic changes re-sync the field');
+  const reloaded = makeBrowserHarness({ gmValues: [...h.gmValues] });
+  assert.equal(reloaded.api.state.respondToLast, true, 'the value survives a reload');
+
+  const a = makeHarness({ rows: [
+    makeRow('14155550100@c.us', 'false_14155550100@c.us_OLD', { text: 'eski' }),
+    makeRow('14155550100@c.us', 'false_14155550100@c.us_TAIL9F', {
+      text: 'son mesaj', timeISO: isoAgo(3600000)
+    })
+  ] });
+  configure(a);
+  a.api.setRespondToLast(true);
+  assert.equal(a.api.enable(), true);
+  assert.equal(a.requests.length, 1);
+  a.api.setRespondToLast(false); // unchecking mid-flight must not abort
+  assert.equal(a.requests[0].aborted, false);
+  assert.ok(a.api.state.pending, 'the pending reply is untouched');
+  complete(a.requests[0], 'Cevap.');
+  finishWait(a);
+  assert.equal(a.fixture.sendClicks, 1, 'the in-flight reply is still delivered');
+});
+
+test('task 9: the synthetic self-test row is never a catch-up candidate', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli', crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  const m0 = h.list.querySelectorAll('[data-id]')[0];
+  h.list.removeChild(m0);
+  // An answered tail keeps enable clean, so only the self-test can generate.
+  h.addRow(`true_${h.jid}_OUT0`, 'own', { fromMe: true, timeISO: isoAgo(3600000) });
+  h.api.setRespondToLast(true);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.requests.length, 0, 'no catch-up from an answered tail');
+
+  trustedClick(testButton(h));
+  assert.equal(h.requests.length, 1);
+  assert.equal(payloadOf(h).message, 'Merhaba nasılsınız?');
+  assert.equal(payloadOf(h).testOnly, true);
+
+  h.api.enable(); // the synthetic row is still mounted when re-enabling
+  assert.equal(h.requests.length, 1, 'no catch-up from the synthetic row');
+  assert.equal(Array.from(h.api.state.catchUpIds).some((id) => /waar-test/.test(id)), false,
+    'no synthetic id entered the catch-up dedupe set');
+  assert.match(visibleStatus(h), /already answered/i);
 });

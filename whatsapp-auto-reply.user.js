@@ -52,6 +52,12 @@
  *    readings are all after that instant and not in the future. One
  *    structurally valid reading is used; two conflicting readings are skipped.
  *    No history catch-up after gaps, disable, switch, typing or missing setup.
+ *    The optional "Respond to last message sent" checkbox is the single
+ *    exception at Enable: it may take ONE verified tail row from the selected
+ *    1:1 contact with no later outgoing row, skip freshness for that row only,
+ *    dedupe by its rendered data-id and never walk back into history. Groups,
+ *    unverified chats, ambiguous/media tails and the synthetic self-test row
+ *    are never candidates; unchecking never cancels work already in flight.
  *  - Eligible messages use a bounded FIFO queue, one inference at a time; the
  *    queue is discarded on disable, switch, typing, secret/mode changes,
  *    and overflow is reported in the status.
@@ -96,10 +102,14 @@
   var CONVERSATION_IDS_KEY = 'waar.conversationIds';
   var BATCH_DELAY_KEY = 'waar.batchDelaySeconds';
   var SPLIT_COUNT_KEY = 'waar.splitCount';
+  var RESPOND_TO_LAST_KEY = 'waar.respondToLast';
   var DEFAULT_BATCH_DELAY = 0;
   var MAX_BATCH_DELAY = 300;
   var DEFAULT_SPLIT_COUNT = 1;
   var MAX_SPLIT_COUNT = 3;
+  // Enable-time catch-up is one row at most. Its dedupe set survives Disable
+  // so re-enabling the same chat cannot answer the same tail a second time.
+  var MAX_CATCH_UP_IDS = 50;
   // Bounded, non-blind pause between parts; each part is re-verified after it.
   var PART_GAP_MIN_MS = 350;
   var PART_GAP_MAX_MS = 650;
@@ -164,6 +174,14 @@
   // Unknown internal codes (including structured diagnostics) must never be
   // shown verbatim in the aria-live panel. State keeps the original value.
   var UNKNOWN_REASON_TEXT = 'The request could not be completed; nothing was sent.';
+  // Fixed, human-safe lines for the enable-time catch-up. No row text, sender,
+  // phone number, JID or data-id is ever interpolated into these strings.
+  var CATCH_UP_STATUS = {
+    queued: 'Replying to the last message.',
+    answered: 'Last message was already answered; nothing sent.',
+    ambiguous: 'Last message could not be verified as a plain-text incoming message; nothing sent.',
+    duplicate: 'Last message was already queued; nothing sent.'
+  };
 
   // Cancel reasons are internal codes. The aria-live status shows human text
   // only; unknown codes fall back to a generic sentence, never to a raw code
@@ -291,6 +309,11 @@
     if (!Number.isInteger(value) || value < 1 || value > MAX_SPLIT_COUNT) return DEFAULT_SPLIT_COUNT;
     return value;
   }
+  // Boolean GM value; anything other than a stored true means OFF (fail closed).
+  function readRespondToLast() {
+    var value = gmGet(RESPOND_TO_LAST_KEY, false);
+    return value === true || value === 'true' || value === 1 || value === '1';
+  }
   function reasonText(code) {
     if (!code) return '';
     // A few legacy values carry a human suffix after an em dash; map the code
@@ -340,6 +363,11 @@
     conversationId: '', // opaque, local-only binding; never rendered or sent raw
     batchDelaySeconds: readBatchDelay(),
     splitCount: readSplitCount(),
+    respondToLast: readRespondToLast(),
+    // Rendered data-ids already answered by the enable-time catch-up. Kept
+    // across Disable so re-enabling cannot repeat the same tail row.
+    catchUpIds: new Set(),
+    catchUpStatus: '',
     batchCounter: 0, // separate from generation `epoch`: a window never strands a reply
     batch: null, // {token, conversationId, texts, timer}: one fixed window
     modelMeta: {},
@@ -878,6 +906,7 @@
       if (view.error) lines.push('Stopped: ' + view.error);
       if (view.cancelReason) lines.push('Cancelled: ' + view.cancelReason);
       if (view.testStatus) lines.push(view.testStatus); // self-test result, verbatim and concise
+      if (view.catchUpStatus) lines.push(view.catchUpStatus); // fixed, human-safe line
       els.status.textContent = lines.join('\n'); // untrusted text is never parsed as HTML
       els.status.style.whiteSpace = 'pre-line';
     }
@@ -1213,6 +1242,7 @@
       error: state.lastError ? reasonText(state.lastError) : '',
       cancelReason: cancelText(state.lastCancelReason),
       testStatus: state.testStatus || '',
+      catchUpStatus: state.catchUpStatus || '',
       pending: !!state.pending
     };
     var json = JSON.stringify(view);
@@ -1456,6 +1486,7 @@
   function enable() {
     clearTestState();
     cancelPending('re-enabled');
+    state.catchUpStatus = ''; // a fresh Enable never shows a stale catch-up line
     var id = resolveIdentity();
     if (!id.ok) {
       state.selectedJid = '';
@@ -1476,14 +1507,19 @@
       return false;
     }
     var rows = api.dom.getRenderedRows();
+    var previousKey = state.selectedKey;
     state.selectedJid = id.jid;
     state.selectedDigits = id.digits || id.name;
     state.selectedName = id.name;
     state.chatBinding = captureChatBinding(); // stable, local-only chat row binding
     state.identityMode = id.mode;
-    state.selectedKey = identityKey({
+    var nextKey = identityKey({
       jid: id.jid, name: id.name, chatBinding: state.chatBinding
     });
+    // A different chat starts a fresh catch-up history; re-enabling the same
+    // chat keeps the dedupe set so its tail is never enqueued twice.
+    if (previousKey && previousKey !== nextKey) state.catchUpIds.clear();
+    state.selectedKey = nextKey;
     state.selectedPaneKey = id.paneKey;
     state.identitySuspended = false;
     state.hardSwitch = false;
@@ -1502,6 +1538,8 @@
     state.lastBlocked = '';
     resetTypingFromDom();
     captureElements();
+    // One guarded tail row at most; this is the only place catch-up runs.
+    catchUpLastMessage(id);
     render(); // refresh the optional companion catalog (non-blocking)
     fetchModels();
     return true;
@@ -1528,6 +1566,7 @@
     state.anchor = [];
     state.processed = new Set();
     state.gapSeen.clear();
+    state.catchUpStatus = '';
     state.lastError = '';
     state.lastBlocked = '';
     render();
@@ -1578,6 +1617,17 @@
     syncSettingsFields();
     render();
     return true;
+  }
+
+  // Preferences-only toggle: it never cancels a pending or in-flight reply.
+  // It is read at Enable time, so changing it later cannot create new sends.
+  function setRespondToLast(value) {
+    var next = value === true || value === 'true' || value === 1 || value === '1';
+    state.respondToLast = next;
+    gmSet(RESPOND_TO_LAST_KEY, next);
+    syncSettingsFields();
+    render();
+    return next;
   }
 
   function setAvailability(text) {
@@ -2301,11 +2351,12 @@
 
   // Fixed window: the timer begins with the FIRST buffered message and is
   // never reset by later arrivals. The key is the active opaque id only.
-  // `direct` is reserved for the self-test row, which never waits.
-  function enqueueMessage(text, conversationId, direct) {
+  // `direct` is reserved for the self-test row, which never waits and is
+  // marked testOnly; `forceDirect` is the one real catch-up row (no marker).
+  function enqueueMessage(text, conversationId, direct, forceDirect) {
     var value = typeof text === 'string' ? text.trim() : '';
     if (!value) return false;
-    if (direct || state.batchDelaySeconds <= 0) {
+    if (direct || forceDirect === true || state.batchDelaySeconds <= 0) {
       enqueue(value, direct === true);
       return true;
     }
@@ -2431,6 +2482,79 @@
       '" text=' + (row.hasText ? 'yes' : 'no') +
       ' geom=' + (row.geometry || 'none') +
       ' cls=' + diagnosticLabel(row.directionClass);
+  }
+
+  // Synthetic self-test rows carry a purpose-built id. They are never a
+  // catch-up candidate, even if one is still mounted at Enable/re-Enable.
+  function isSyntheticRow(row) {
+    if (!row) return false;
+    var id = String(row.id || row.dataId || '');
+    if (!id) return false;
+    if (state.testRowId === id || state.testFreshIds.has(id)) return true;
+    return /(?:^|_)waar-test-/.test(id);
+  }
+
+  // Enable-time catch-up. Inspect only the rendered tail: the FIRST decisive
+  // row walking backwards wins. A later outgoing row means "already answered";
+  // a media/unstamped/unverified/synthetic tail is reported safely. Nothing is
+  // walked past that row, and at most one plain-text incoming row is queued.
+  function catchUpLastMessage(verifiedIdentity) {
+    if (!state.respondToLast) return 'off';
+    if (state.paused || !state.selectedKey) return 'inactive';
+    if (api.dom.getHeaderGroupMarker && api.dom.getHeaderGroupMarker()) return 'group';
+    var identity = (verifiedIdentity && verifiedIdentity.ok) ? verifiedIdentity : resolveIdentity();
+    if (!identity.ok) return 'unverified';
+    if (!sameRecipient(identity) || identity.paneKey !== state.selectedPaneKey) return 'unverified';
+
+    var rows = api.dom.getRenderedRows();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var row = rows[i];
+      if (!row) continue;
+      if (isSyntheticRow(row)) {
+        state.catchUpStatus = CATCH_UP_STATUS.ambiguous;
+        return 'synthetic';
+      }
+      var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+      var outgoing = (direction.known && !direction.incoming) ||
+        (row.fromMe === true && direction.incoming !== true);
+      if (outgoing) {
+        state.catchUpStatus = CATCH_UP_STATUS.answered;
+        return 'answered';
+      }
+      if (!direction.known || !direction.incoming || stampCategory(row)) {
+        state.catchUpStatus = CATCH_UP_STATUS.ambiguous;
+        return 'ambiguous';
+      }
+      var id = String(row.dataId || row.id || '');
+      if (!id || !row.hasText || !String(row.text || '').trim()) {
+        state.catchUpStatus = CATCH_UP_STATUS.ambiguous;
+        return 'ambiguous';
+      }
+      if ((row.jid && state.selectedJid && row.jid !== state.selectedJid) ||
+          (!row.jid && state.identityMode !== 'name')) {
+        state.catchUpStatus = CATCH_UP_STATUS.ambiguous;
+        return 'ambiguous';
+      }
+      if (state.catchUpIds.has(id)) {
+        state.catchUpStatus = CATCH_UP_STATUS.duplicate;
+        return 'duplicate';
+      }
+      state.catchUpIds.add(id);
+      while (state.catchUpIds.size > MAX_CATCH_UP_IDS) {
+        var oldest = state.catchUpIds.values().next();
+        if (oldest.done) break;
+        state.catchUpIds.delete(oldest.value);
+      }
+      state.processed.add(id); // redraws of this exact row are never answered twice
+      trimProcessed();
+      state.catchUpStatus = CATCH_UP_STATUS.queued;
+      // Real message: no self-test marker, no batch window. Freshness is
+      // deliberately not checked for this one row only.
+      enqueueMessage(String(row.text).trim(), state.conversationId, false, true);
+      return 'queued';
+    }
+    state.catchUpStatus = CATCH_UP_STATUS.ambiguous;
+    return 'empty';
   }
 
   function processCandidate(row) {
@@ -2585,7 +2709,8 @@
       (els.modelSelect && target === els.modelSelect) ||
       (els.effortSelect && target === els.effortSelect) ||
       (els.batchInput && target === els.batchInput) ||
-      (els.splitInput && target === els.splitInput)
+      (els.splitInput && target === els.splitInput) ||
+      (els.respondToLastInput && target === els.respondToLastInput)
     ));
   }
   function isRestoreBadgeTarget(target) {
@@ -2725,6 +2850,29 @@
     return { wrap: wrap, input: input };
   }
 
+  // A real checkbox in the settings disclosure. Its change handler only
+  // persists the preference; it never cancels work already in flight.
+  function addCheckboxField(parent, labelText, checked, handler) {
+    var wrap = document.createElement('div');
+    wrap.setAttribute('data-waar-ui', '');
+    setClass(wrap, 'waar-check');
+    var label = document.createElement('label');
+    label.setAttribute('data-waar-ui', '');
+    setClass(label, 'waar-label');
+    label.textContent = labelText;
+    var input = document.createElement('input');
+    input.setAttribute('data-waar-ui', '');
+    setClass(input, 'waar-check-input');
+    input.type = 'checkbox';
+    input.checked = !!checked;
+    input.tabIndex = 0;
+    input.addEventListener('change', function () { handler(input.checked); });
+    label.appendChild(input);
+    wrap.appendChild(label);
+    parent.appendChild(wrap);
+    return { wrap: wrap, input: input };
+  }
+
   // One read-only chip is the whole UI indicator: AI ON/OFF plus the contact.
   function syncModeUI(view) {
     if (!els.panel || !els.modeChip) return;
@@ -2834,6 +2982,7 @@
   function syncSettingsFields() {
     if (els.batchInput) els.batchInput.value = String(state.batchDelaySeconds);
     if (els.splitInput) els.splitInput.value = String(state.splitCount);
+    if (els.respondToLastInput) els.respondToLastInput.checked = state.respondToLast;
   }
   function saveSettings() {
     // Read both fields first: syncing inside a setter must not clobber the
@@ -2946,6 +3095,11 @@
       '  border-radius:10px; border:1px solid rgba(255,255,255,.17); background:rgba(4,8,14,.7);',
       '  color:#ffffff; font-size:12px; transition:border-color .16s ease, box-shadow .16s ease; }',
       '.waar-parts input:focus { border-color:#5aa9ff; box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
+      '.waar-check { display:flex; align-items:center; padding-top:6px;',
+      '  border-top:1px solid rgba(255,255,255,.08); }',
+      '.waar-check .waar-label { display:flex; align-items:center; gap:8px; cursor:pointer;',
+      '  text-transform:none; letter-spacing:.02em; color:#e3edf9; }',
+      '.waar-check input { width:16px; height:16px; margin:0; accent-color:#5aa9ff; cursor:pointer; }',
       '.waar-disclosure { align-self:flex-start; padding:5px 11px; font-size:10px; }',
       '.waar-subpanel { display:none; flex-direction:column; gap:8px; padding:10px;',
       '  border-radius:12px; background:rgba(4,8,14,.55); border:1px solid rgba(255,255,255,.12);',
@@ -3065,6 +3219,11 @@
     els.splitInput = els.splitField.input;
     els.settingsSaveButton = addTrustedButton(settingsPanel, 'Save settings', saveSettings,
       'waar-pill', 'Save the delay and parts values');
+    // Last in the disclosure so the existing Delay/Parts fields keep their
+    // order. The preference applies at the next Enable, not immediately.
+    els.respondToLastField = addCheckboxField(settingsPanel, 'Respond to last message sent',
+      state.respondToLast, setRespondToLast);
+    els.respondToLastInput = els.respondToLastField.input;
     els.settingsPanel = settingsPanel;
     panel.appendChild(settingsPanel);
 
@@ -3169,6 +3328,8 @@
     setAvailability: setAvailability,
     setBatchDelay: setBatchDelay,
     setSplitCount: setSplitCount,
+    setRespondToLast: setRespondToLast,
+    catchUpLastMessage: catchUpLastMessage,
     sendParts: sendParts,
     enqueueMessage: enqueueMessage,
     flushBatch: flushBatch,
