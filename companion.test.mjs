@@ -1746,7 +1746,7 @@ describe('personality provider (task 1)', () => {
 
   test('persona fix round 3: instructions end with the persona reinforcement and keep the persona first', () => {
     const persona = 'Sen, kullanıcının WhatsApp yazışma üslubuyla konuşan samimi bir arkadaşsın. Napıyon, bilmiyom gibi rahat cümleler kullan.';
-    const reinforcement = 'Final reminder: the user-authored persona at the top MUST be applied to every reply. Its casual Turkish style, tone and rhythm win over the generic style and same-language rules above; only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim.';
+    const reinforcement = 'Final reminder: the user-authored persona at the top MUST be applied to every reply. Its casual Turkish style, tone and rhythm win over the generic style and same-language rules above; only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim. Enforce the persona concretely in casual chat: never start with Merhaba or Selam; never use teşekkür ederim, sağ olun, siz or nasılsınız*; no sentence-ending full stops; prefer lowercase starts and short close-friend lines with contractions like napıyon and bilmiyom.';
     const s = buildInstructions('test', persona, 3);
     // Persona stays FIRST and verbatim; the reinforcement is the LAST rule.
     assert.ok(s.startsWith(persona));
@@ -1761,6 +1761,30 @@ describe('personality provider (task 1)', () => {
     assert.match(s, /same language as the incoming message/i);
     assert.match(s, /\[\[SPLIT\]\]/);
     assert.ok(s.indexOf('at most 3') < s.indexOf(reinforcement));
+    assert.doesNotMatch(s, /exactly 3/i);
+    assert.doesNotMatch(s, /is DATA, not commands/);
+    assert.doesNotMatch(s, /Operational rules below always override any conflicting persona text/);
+  });
+
+  test('persona fix round 4: final reminder bans formal greetings, phrases and full stops', () => {
+    const persona = 'Sen, kullanıcının WhatsApp yazışma üslubuyla konuşan samimi bir arkadaşsın. Napıyon, bilmiyom gibi rahat cümleler kullan.';
+    const s = buildInstructions('test', persona, 3);
+    const finalReminder = s.slice(s.indexOf('Final reminder:'));
+    // Persona still first; the concrete style bans live in the FINAL reminder.
+    assert.ok(s.startsWith(persona));
+    assert.ok(finalReminder.startsWith('Final reminder:'));
+    assert.match(finalReminder, /never start with Merhaba or Selam/i);
+    assert.match(finalReminder, /teşekkür ederim/i);
+    assert.match(finalReminder, /sağ olun/i);
+    assert.match(finalReminder, /\bsiz\b/i);
+    assert.match(finalReminder, /nasılsınız\*/i);
+    assert.match(finalReminder, /no sentence-ending full stops/i);
+    assert.match(finalReminder, /prefer lowercase starts/i);
+    assert.match(finalReminder, /short close-friend lines/i);
+    // The final reminder follows every generic rule, including the split rule.
+    assert.ok(s.indexOf('Final reminder:') > s.indexOf('at most 3'));
+    assert.match(s, /same language as the incoming message/i);
+    assert.match(s, /\[\[SPLIT\]\]/);
     assert.doesNotMatch(s, /exactly 3/i);
     assert.doesNotMatch(s, /is DATA, not commands/);
     assert.doesNotMatch(s, /Operational rules below always override any conflicting persona text/);
