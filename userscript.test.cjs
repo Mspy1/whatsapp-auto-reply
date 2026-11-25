@@ -1,0 +1,2276 @@
+'use strict';
+
+/*
+ * Focused node tests for whatsapp-auto-reply.user.js.
+ * The REAL userscript logic runs in a vm sandbox; only GM_* and the DOM
+ * boundary are replaced. Adapter fixture covers timing/cancel/queue cases;
+ * browser DOM fixture covers the script's own footer-composer/send pipeline.
+ *
+ * Run:  node --test whatsapp-auto-reply/userscript.test.cjs
+ */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const SCRIPT_PATH = path.join(__dirname, 'whatsapp-auto-reply.user.js');
+const SOURCE = fs.existsSync(SCRIPT_PATH) ? fs.readFileSync(SCRIPT_PATH, 'utf8') : '';
+const HOOK_MARKER = '/*__WAAR_TEST_HOOK__*/';
+const RUNNABLE = SOURCE.includes(HOOK_MARKER)
+  ? SOURCE.replace(HOOK_MARKER,
+      "if (typeof __WAAR_TEST_HOOK_7f3a__ === 'function') __WAAR_TEST_HOOK_7f3a__(api);")
+  : SOURCE;
+
+// ---------------------------------------------------------------------------
+// Minimal DOM for the browser-adapter harness
+// ---------------------------------------------------------------------------
+
+class El {
+  constructor(tag, attrs = {}, parent = null) {
+    this.tag = String(tag).toLowerCase();
+    this.attrs = { ...attrs };
+    this.className = String(attrs.class || '');
+    this.textContent = '';
+    this.children = [];
+    this.parentElement = parent;
+    this.style = {};
+    this.listeners = {};
+    this.visible = true;
+    this.clicks = 0;
+  }
+  setAttribute(key, value) {
+    this.attrs[key] = String(value);
+    if (key === 'class') this.className = String(value);
+  }
+  getAttribute(key) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, key) ? this.attrs[key] : null;
+  }
+  appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index !== -1) { this.children.splice(index, 1); child.parentElement = null; }
+    return child;
+  }
+  addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
+  dispatchEvent(event) {
+    if (event.inputType === 'insertText') this.textContent = String(this.textContent || '') + String(event.data || '');
+    if (event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContent') this.textContent = '';
+    (this.listeners[event.type] || []).forEach((fn) => fn(event));
+    return true;
+  }
+  focus() { this.focused = true; }
+  click() { this.clicks += 1; }
+  contains(node) { if (node === this) return true; return this.children.some((c) => c.contains(node)); }
+  closest(selector) {
+    const wanted = selector.trim().split(/\s+/).pop();
+    let node = this;
+    while (node) { if (matchesSimple(node, wanted)) return node; node = node.parentElement; }
+    return null;
+  }
+  getClientRects() { return this.visible ? [{}] : []; }
+  getBoundingClientRect() {
+    return this.rect || { left: 0, right: 0, width: 0, top: 0, bottom: 0, height: 0 };
+  }
+  isSameNode(other) { return other === this; }
+  matches(selector) { return selector.split(',').some((p) => matchesSimple(this, p.trim())); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  querySelectorAll(selector) {
+    const parts = selector.trim().split(/\s+/);
+    const all = [];
+    const walk = (node) => node.children.forEach((child) => { all.push(child); walk(child); });
+    walk(this);
+    return all.filter((el) => {
+      if (!matchesSimple(el, parts[parts.length - 1])) return false;
+      let ancestor = el.parentElement;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        let found = false;
+        while (ancestor) {
+          if (matchesSimple(ancestor, parts[i])) { found = true; ancestor = ancestor.parentElement; break; }
+          ancestor = ancestor.parentElement;
+        }
+        if (!found) return false;
+      }
+      return true;
+    });
+  }
+}
+
+function matchesSimple(el, selector) {
+  const id = /#([\w-]+)/.exec(selector);
+  if (id && el.attrs.id !== id[1]) return false;
+  const tag = /^[a-zA-Z][\w-]*/.exec(selector);
+  if (tag && el.tag !== tag[0].toLowerCase()) return false;
+  const attr = /\[([\w-]+)(?:=["']?([^\]"']*)["']?)?\]/g;
+  let m;
+  while ((m = attr.exec(selector))) {
+    if (!Object.prototype.hasOwnProperty.call(el.attrs, m[1])) return false;
+    if (m[2] !== undefined && String(el.attrs[m[1]]) !== m[2]) return false;
+  }
+  const klass = /\.([A-Za-z0-9_-]+)/g;
+  while ((m = klass.exec(selector))) {
+    if (!String(el.attrs.class || '').split(/\s+/).includes(m[1])) return false;
+  }
+  return true;
+}
+
+class FakeEvent {
+  constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.isTrusted = false; }
+  preventDefault() { this.defaultPrevented = true; }
+}
+class InputEventStub extends FakeEvent {
+  constructor(type, init = {}) {
+    super(type, init);
+    this.inputType = init.inputType || '';
+    this.data = init.data === undefined ? null : init.data;
+  }
+}
+
+function makeRow(jid, id, opts = {}) {
+  return {
+    id, dataId: id, jid,
+    fromMe: !!opts.fromMe,
+    hasText: opts.hasText !== undefined ? opts.hasText : !!opts.text,
+    directionKnown: opts.directionKnown !== undefined ? opts.directionKnown : true,
+    incoming: opts.incoming !== undefined ? opts.incoming : !opts.fromMe,
+    text: opts.text || '', timeISO: opts.timeISO || '', prePlain: opts.prePlain || '',
+    element: { tag: 'div' }
+  };
+}
+const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+const freshRow = (jid, id, text) => makeRow(jid, id, { text, timeISO: isoAgo(60000) });
+const staleRow = (jid, id, text) => makeRow(jid, id, { text, timeISO: isoAgo(3600000) });
+function armFreshness(h, ago = 120000) { h.api.state.baselineAt = Date.now() - ago; }
+function configure(h) {
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+}
+function complete(request, reply, status = 200) {
+  request.onload({ status, responseText: JSON.stringify({ reply }) });
+}
+function completeModel(h, catalog, status = 200) {
+  const request = h.modelRequests[h.modelRequests.length - 1];
+  assert.ok(request, 'a /models request was made');
+  request.onload({
+    status,
+    responseText: typeof catalog === 'string' ? catalog : JSON.stringify(catalog)
+  });
+}
+function failModel(h, status = 503) {
+  const request = h.modelRequests[h.modelRequests.length - 1];
+  assert.ok(request, 'a /models request was made');
+  request.onload({ status, responseText: 'not json' });
+}
+function trustedClick(el) { el.dispatchEvent({ type: 'click', isTrusted: true }); }
+function finishWait(h) { if (h.fixture && h.fixture.footerWatch) h.fixture.footerWatch(); }
+function sendOnce(h) {
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'exactly one /reply request');
+  return JSON.parse(h.requests[0].details.data);
+}
+
+// ---------------------------------------------------------------------------
+// Harness A: stateful adapter fixture
+// ---------------------------------------------------------------------------
+
+function makeHarness(options = {}) {
+  const number = options.number || '14155550100';
+  const jid = `${number}@c.us`;
+  const firstId = `false_${jid}_MSG0`;
+
+  const fixture = {
+    header: options.header || '+1 415 555 0100',
+    headerInfoLabel: options.headerInfoLabel || '',
+    chatRowKey: 'chat-row-A',
+    headerEl: { id: 'header-A' },
+    paneKey: 'pane-A',
+    rootEl: { id: '#main' },
+    rootOk: true,
+    composerEl: { id: 'composer-A' },
+    footerComposerEl: { id: 'footer-composer-A' },
+    footerComposerOk: true,
+    sendEl: { id: 'send-A' },
+    sendControl: null,
+    composerOwned: true,
+    composerText: '',
+    sendClicks: 0,
+    rows: options.rows || [makeRow(jid, firstId, { text: 'eski mesaj' })],
+    statuses: [],
+    onFocus: null,
+    onInsert: null,
+    clickedSendEl: null,
+    focusedEl: null,
+    footerWatch: null,
+    asyncCommit: false,
+    pendingDraft: null,
+    commitDraft: () => {
+      fixture.composerText = fixture.pendingDraft === null ? '' : fixture.pendingDraft;
+      fixture.pendingDraft = null;
+      fixture.sendControl = fixture.sendEl;
+    }
+  };
+
+  const requests = [];
+  const modelRequests = [];
+  const gmValues = new Map(options.gmValues || []);
+  const prompts = [];
+  let api;
+
+  const adapter = {
+    getHeaderTitle: () => fixture.header,
+    getHeaderElement: () => fixture.headerEl,
+    getHeaderInfoLabel: () => fixture.headerInfoLabel,
+    getHeaderContactName: () => {
+      const match = /^(?:Kişi bilgisi|Contact info|Contact information)\s+(.+)$/i.exec(fixture.headerInfoLabel || '');
+      return match ? match[1].trim() : '';
+    },
+    getSelectedChatRowKey: () => fixture.chatRowKey,
+    getSelectedChatRowTitle: () => options.header || '+1 415 555 0100',
+    getSelectedChatRowTitles: () => [options.header || '+1 415 555 0100'],
+    getMainRoot: () => (fixture.rootOk ? fixture.rootEl : null),
+    getPaneKey: () => fixture.paneKey,
+    getSidebarTitleProblem: () => fixture.sidebarTitleProblem || '',
+    getRenderedRows: () => fixture.rows.map((r) => ({ ...r })),
+    getComposer: () => fixture.composerEl,
+    getFooterComposer: () => (fixture.footerComposerOk ? fixture.footerComposerEl : null),
+    getFooterSendControl: () => fixture.sendControl,
+    getElementText: (el) => (el === fixture.footerComposerEl ? fixture.composerText : ''),
+    focusElement: (el) => { fixture.focusedEl = el; if (fixture.onFocus) fixture.onFocus(); },
+    setElementText: (el, text) => {
+      if (fixture.asyncCommit) {
+        fixture.pendingDraft = String(text);
+      } else {
+        fixture.composerText = String(text);
+        if (fixture.autoSendControl !== false) fixture.sendControl = fixture.sendEl;
+      }
+      if (fixture.onInsert) fixture.onInsert();
+    },
+    clickElement: (el) => {
+      fixture.clickedSendEl = el;
+      fixture.sendClicks += 1;
+      fixture.composerText = ''; // WhatsApp clears the composer after a send
+      fixture.sendControl = null;
+    },
+    isSameNode: (a, b) => a === b,
+    watchFooter: (callback) => {
+      fixture.footerWatch = callback;
+      return () => { fixture.footerWatch = null; };
+    },
+    isComposerOwnedByPane: () => !!fixture.composerOwned,
+    getComposerText: () => fixture.composerText,
+    renderStatus: (view) => { fixture.statuses.push({ ...view }); }
+  };
+
+  function GM_xmlhttpRequest(details) {
+    const request = {
+      details, aborted: false,
+      abort() { this.aborted = true; },
+      onload: details.onload, onerror: details.onerror,
+      ontimeout: details.ontimeout, onabort: details.onabort
+    };
+    if (/\/models(?:\?|$)/.test(details.url || '')) modelRequests.push(request);
+    else requests.push(request);
+    return request;
+  }
+
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {}, info() {} },
+    setTimeout: () => 1, clearTimeout() {}, Event: FakeEvent, InputEvent: InputEventStub,
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    location: { protocol: 'https:', hostname: 'web.whatsapp.com', href: 'https://web.whatsapp.com/', origin: 'https://web.whatsapp.com' },
+    document: {
+      addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+      createElement: () => new El('div'), body: { appendChild() {} },
+      head: { appendChild() {} }, documentElement: {}
+    },
+    GM_xmlhttpRequest,
+    GM_getValue: (key, fallback) => (gmValues.has(key) ? gmValues.get(key) : fallback),
+    GM_setValue: (key, value) => { gmValues.set(key, value); },
+    prompt: (message) => { prompts.push(message); return 'pair-secret-123'; },
+    confirm: () => true,
+    __WAAR_TEST_HOOK_7f3a__: (exposed) => { api = exposed; }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
+  if (!api) throw new Error('no test hook');
+  api.dom = adapter;
+  return { api, fixture, requests, modelRequests, gmValues, prompts, number, jid, firstId };
+}
+
+// ---------------------------------------------------------------------------
+// Harness B: real browserDom against a minimal DOM
+// ---------------------------------------------------------------------------
+
+function livePrePlain(sender) {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  return `[${hh}:${mm}, ${dd}.${mo}.${d.getFullYear()}] ${sender}:`;
+}
+
+function addBrowserRow(list, jid, id, text, opts = {}) {
+  const direction = opts.fromMe ? 'message-out' : (opts.noDirection ? '' : 'message-in');
+  const row = new El('div', { 'data-id': id, class: `${direction} message`.trim() });
+  row.rect = { left: 525, right: 1526, width: 1001, top: 0, bottom: 20, height: 20 };
+  const messageContainer = new El('div', { 'data-testid': 'msg-container' });
+  messageContainer.rect = opts.rect || { left: 587, right: 670, width: 83, top: 0, bottom: 20, height: 20 };
+  row.appendChild(messageContainer);
+  if (text !== null) {
+    if (opts.explorer) {
+      const container = new El('div', {
+        class: 'copyable-text', 'data-pre-plain-text': livePrePlain(opts.sender || 'Ali Veli')
+      });
+      const selectable = new El('span', { class: 'selectable-text' });
+      const inner = new El('span');
+      inner.textContent = text;
+      selectable.appendChild(inner);
+      container.appendChild(selectable);
+      messageContainer.appendChild(container);
+      row.setAttribute('data-pre-plain-text', livePrePlain(opts.sender || 'Ali Veli'));
+    } else {
+      const body = new El('div', { class: 'selectable-text copyable-text' });
+      body.textContent = text;
+      messageContainer.appendChild(body);
+    }
+  }
+  if (opts.caption) {
+    const caption = new El('div', { class: 'copyable-text caption' });
+    caption.textContent = opts.caption;
+    messageContainer.appendChild(caption);
+  }
+  if (opts.timeISO) messageContainer.appendChild(new El('time', { datetime: opts.timeISO }));
+  if (opts.prePlain) row.setAttribute('data-pre-plain-text', opts.prePlain);
+  list.appendChild(row);
+  return row;
+}
+
+function makeBrowserHarness(options = {}) {
+  const jid = '14155550100@c.us';
+  const body = new El('body');
+  const main = new El('div', { id: 'main', 'data-testid': 'chat-list-pane' });
+  main.rect = { left: 525, right: 1536, width: 1011, top: 0, bottom: 800, height: 800 };
+  body.appendChild(main);
+  const header = new El('header', { 'data-testid': 'conversation-header' });
+  const title = new El('span', { 'data-testid': 'conversation-header-title', title: options.header || '+1 415 555 0100' });
+  header.appendChild(title);
+  const visibleName = options.header || '+1 415 555 0100';
+  const infoButton = new El('button', {
+    'data-testid': 'conversation-info-header-button',
+    'aria-label': 'Kişi bilgisi',
+    title: 'Kişi bilgisi',
+    'aria-labelledby': 'waar-profile-marker waar-profile-name'
+  });
+  header.appendChild(infoButton);
+  header.appendChild(new El('span', { id: 'waar-profile-marker', dir: 'auto', title: 'Kişi bilgisi' }));
+  header.appendChild(new El('span', { id: 'waar-profile-name', dir: 'auto', title: visibleName }));
+  main.appendChild(header);
+  const chatList = new El('div', { id: 'pane-side', 'data-testid': 'chat-list' });
+  const chatRow = new El('div', { class: 'chat-row', tabindex: '-1', 'aria-selected': 'true' });
+  const stableTitle = new El('span', { title: options.header || '+1 415 555 0100' });
+  const previewTitle = new El('span', { title: 'önizleme değişir' });
+  chatRow.appendChild(stableTitle);
+  chatRow.appendChild(previewTitle);
+  const stableRow = new El('div', { role: 'row', 'data-testid': 'chat-row-A' });
+  stableRow.appendChild(chatRow);
+  chatList.appendChild(stableRow);
+  body.appendChild(chatList);
+  const list = new El('div', { 'data-testid': 'message-list' });
+  main.appendChild(list);
+  const footer = new El('footer', { 'data-testid': 'conversation-footer' });
+  const composer = new El('div', { 'contenteditable': 'true', 'data-testid': 'conversation-composer', role: 'textbox' });
+  footer.appendChild(composer);
+  main.appendChild(footer);
+  addBrowserRow(list, jid, `false_${jid}_M0`, 'eski mesaj');
+
+  const head = new El('head');
+  const documentStub = {
+    body, head,
+    documentElement: { dir: 'ltr' },
+    activeElement: null,
+    createElement: (tag) => new El(tag),
+    addEventListener() {},
+    querySelector: (sel) => body.querySelectorAll(sel)[0] || null,
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    createRange: () => ({ selectNodeContents() {}, collapse() {} }),
+    execCommand: (command, ui, text) => {
+      if (command === 'selectAll') return !!documentStub.activeElement;
+      if (command !== 'insertText' || !documentStub.activeElement) return false;
+      documentStub.activeElement.textContent = String(text);
+      documentStub.activeElement.dispatchEvent(new FakeEvent('input', { bubbles: true }));
+      return true;
+    }
+  };
+  composer.focus = () => { documentStub.activeElement = composer; composer.focused = true; };
+  const requests = [];
+  const modelRequests = [];
+  const gmValues = new Map(options.gmValues || []);
+  const browserObservers = [];
+  let api;
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {}, info() {} },
+    setTimeout: () => 1, clearTimeout() {}, Event: FakeEvent, InputEvent: InputEventStub,
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; browserObservers.push(this); }
+      observe() {} disconnect() {} takeRecords() { return []; }
+    },
+    location: { protocol: 'https:', hostname: 'web.whatsapp.com', href: 'https://web.whatsapp.com/', origin: 'https://web.whatsapp.com' },
+    document: documentStub,
+    GM_xmlhttpRequest: (details) => {
+      const request = {
+        details, aborted: false,
+        abort() { this.aborted = true; },
+        onload: details.onload, onerror: details.onerror,
+        ontimeout: details.ontimeout, onabort: details.onabort
+      };
+      if (/\/models(?:\?|$)/.test(details.url || '')) modelRequests.push(request);
+      else requests.push(request);
+      return request;
+    },
+    GM_getValue: (key, fallback) => (gmValues.has(key) ? gmValues.get(key) : fallback),
+    GM_setValue: (key, value) => { gmValues.set(key, value); },
+    prompt: () => 'pair-secret-123', confirm: () => true,
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+    __WAAR_TEST_HOOK_7f3a__: (exposed) => { api = exposed; }
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
+  if (!api) throw new Error('browser harness: no hook');
+  return {
+    api, requests, modelRequests, gmValues, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
+    triggerObserver: () => browserObservers.slice().forEach((observer) => {
+      if (observer.callback) observer.callback([]);
+    }),
+    list, footer, composer, jid,
+    addRow: (id, text, opts) => addBrowserRow(list, jid, id, text, opts),
+    makeSendControl: (icon = 'send') => {
+      const button = new El('button', { 'aria-label': 'Send' });
+      button.appendChild(new El('span', { 'data-icon': icon }));
+      footer.appendChild(button);
+      return button;
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Metadata / wiring
+// ---------------------------------------------------------------------------
+
+test('production source is scoped, sandboxed and does not expose the test hook', () => {
+  assert.match(SOURCE, /@match\s+https:\/\/web\.whatsapp\.com\/\*/);
+  assert.match(SOURCE, /@noframes/);
+  assert.match(SOURCE, /@sandbox\s+DOM/);
+  assert.match(SOURCE, /@connect\s+127\.0\.0\.1/);
+  assert.match(SOURCE, /GM_xmlhttpRequest/);
+  assert.match(SOURCE, /anonymous:\s*true/);
+  assert.match(SOURCE, /redirect:\s*'error'/);
+  assert.match(SOURCE, /GM_getValue/);
+  assert.match(SOURCE, /GM_setValue/);
+  assert.match(SOURCE, /setTimeout/);
+  assert.match(SOURCE, /clearTimeout/);
+  assert.match(SOURCE, /data-waar-ui/);
+  assert.match(SOURCE, /compositionstart/);
+  assert.match(SOURCE, /beforeinput/);
+  assert.match(SOURCE, /makeBeforeInput\(['"]insertText/);
+  assert.match(SOURCE, /deleteContentBackward/);
+  assert.doesNotMatch(SOURCE, /execCommand\(['"]insertText/);
+  assert.match(SOURCE, /document\.activeElement/);
+  assert.match(SOURCE, /Gönder/);
+  assert.match(SOURCE, /Kişi bilgisi/);
+  assert.match(SOURCE, /Contact info/);
+  assert.match(SOURCE, /DD\.MM\.YYYY/);
+  assert.match(SOURCE, /@version      0\.6\.5/);
+  assert.match(SOURCE, /\/models/);
+  assert.match(SOURCE, /waar\.model|MODEL_KEY/);
+  assert.match(SOURCE, /waar\.provider|PROVIDER_KEY/);
+  assert.match(SOURCE, /waar\.effort|EFFORT_KEY/);
+  assert.match(SOURCE, /getSidebarTitleProblem/);
+  assert.match(SOURCE, /waar-preview/);
+  const paneFn = /getPaneKey: function \(\) \{[\s\S]*?\n    \}/.exec(SOURCE);
+  assert.ok(paneFn, 'getPaneKey exists');
+  assert.doesNotMatch(paneFn[0], /getSelectedChatRowKey/);
+  assert.match(SOURCE, /data-waar-build/);
+  assert.match(SOURCE, /draft-clearing-failed — manually discard/);
+  assert.match(SOURCE, /waitForSendControl/);
+  assert.match(SOURCE, /waitForDraftText/);
+  assert.match(SOURCE, /waar-panel-style/);
+  assert.match(SOURCE, /prefers-reduced-motion/);
+  assert.match(SOURCE, /backdrop-filter:blur/);
+  assert.match(SOURCE, /waar-active/);
+  assert.doesNotMatch(SOURCE, /Confirm live|step 1 of 2|step 2 of 2|Pause \/ Resume|Back to dry run|Set availability note|Save note/i);
+  assert.doesNotMatch(SOURCE, /window\.prompt|window\.confirm|nativePrompt|nativeConfirm/);
+  assert.match(SOURCE, /data-waar-ui.*button:focus|button:focus[\s\S]{0,80}color/);
+  assert.match(SOURCE, /\/\*__WAAR_TEST_HOOK__\*\//);
+  assert.doesNotMatch(SOURCE, /__WAAR_TEST_HOOK_7f3a__/);
+  assert.doesNotMatch(SOURCE, /document\.cookie/);
+  assert.doesNotMatch(SOURCE, /new\s+WebSocket/);
+  assert.doesNotMatch(SOURCE, /localStorage|sessionStorage/);
+});
+
+test('live confirmation shows a factual account-risk notice', () => {
+  assert.match(SOURCE, /automated messaging can put your account at risk/i);
+});
+
+// ---------------------------------------------------------------------------
+// Defaults / identity
+// ---------------------------------------------------------------------------
+
+const DEFAULT_NOTE = 'Şu anda çalışıyorum; en kısa sürede yanıtlayacağım.';
+
+test('fresh reload starts disabled, dry, unselected with the default note', () => {
+  const h = makeHarness();
+  assert.equal(h.api.state.paused, true);
+  assert.equal(h.api.state.dryRun, true);
+  assert.equal(h.api.state.selectedJid, null);
+  assert.equal(h.api.state.availability, DEFAULT_NOTE);
+  assert.equal(h.gmValues.get('waar.availability'), DEFAULT_NOTE);
+  assert.ok(h.api.state.availability.length >= 1 && h.api.state.availability.length <= 500);
+});
+
+test('a stored availability note is reused and there is no note editor', () => {
+  const h = makeHarness({ gmValues: [['waar.availability', 'test']] });
+  assert.equal(h.api.state.availability, 'test');
+  assert.equal(h.gmValues.get('waar.availability'), 'test');
+  assert.doesNotMatch(SOURCE, /Save note|Set availability note/i);
+});
+
+test('enabling stores JID only and stays dry', () => {
+  const h = makeHarness();
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.selectedJid, '14155550100@c.us');
+  assert.equal(h.api.state.selectedDigits, '14155550100');
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.dryRun, true);
+  assert.doesNotMatch(JSON.stringify(h.api.state), /Alice/);
+});
+
+test('named header fails closed: paused, explained, aborted', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+  h.api.scan();
+  const request = h.requests[0];
+  h.fixture.header = 'Alice Smith';
+  h.api.scan();
+  assert.equal(request.aborted, true);
+  assert.equal(h.api.state.paused, true);
+  assert.match(h.api.state.lastError, /header/i);
+});
+
+test('groups, LIDs and conflicting rows fail closed', () => {
+  const group = makeHarness({ rows: [makeRow('120363999@g.us', 'false_120363999@g.us_G1', { text: 'hi' })] });
+  group.fixture.header = '120363999';
+  assert.equal(group.api.enable(), false);
+  assert.match(group.api.state.lastError, /group|direct|jid/i);
+
+  const lid = makeHarness({ rows: [makeRow('14155550100@lid', 'false_14155550100@lid_L1', { text: 'hi' })] });
+  assert.equal(lid.api.enable(), false);
+  assert.match(lid.api.state.lastError, /direct|jid/i);
+
+  const mixed = makeHarness({ rows: [
+    makeRow('14155550100@c.us', 'false_14155550100@c.us_G0', { text: 'a' }),
+    makeRow('14155550199@c.us', 'false_14155550199@c.us_G1', { text: 'b' })
+  ] });
+  assert.equal(mixed.api.enable(), false);
+  assert.match(mixed.api.state.lastError, /conflict|jid/i);
+});
+
+// ---------------------------------------------------------------------------
+// Gating
+// ---------------------------------------------------------------------------
+
+test('no inference until a note and a valid pairing secret are configured; status explains', () => {
+  const h = makeHarness();
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.match(view.blocked, /availability note|pairing secret/i);
+  configure(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M2`, 'yeni mesaj'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a new row becomes eligible once configured');
+});
+
+test('paused: no POST and stale history is skipped after resume', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.togglePause();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_PAUSED1`, 'while paused'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+  h.api.togglePause();
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+});
+
+test('draft in composer blocks inference', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.composerText = 'my own draft';
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+});
+
+test('only messages after enable are new', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'selam'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+});
+
+test('request is exact; the availability note stays within 1-500 chars', () => {
+  const h = makeHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+  h.api.scan();
+  const details = h.requests[0].details;
+  assert.equal(details.method, 'POST');
+  assert.equal(details.url, 'http://127.0.0.1:8765/reply');
+  assert.equal(details.anonymous, true);
+  assert.equal(details.redirect, 'error');
+  assert.equal(details.headers['Content-Type'], 'application/json');
+  assert.equal(details.headers.Authorization, 'Bearer pair-secret-123');
+  assert.deepEqual(JSON.parse(details.data), { message: 'naber?', availability: 'I can reply briefly.' });
+  assert.equal(h.api.setAvailability(''), false);
+  assert.equal(h.api.setAvailability('x'.repeat(501)), false);
+  assert.equal(h.api.setAvailability('Busy today — I will reply later.'), true);
+  assert.equal(h.api.state.availability, 'Busy today — I will reply later.');
+});
+
+test('the stored note is sent once per payload; the default is sent when none is stored', () => {
+  for (const [setup, expected] of [
+    [() => makeHarness({ gmValues: [['waar.availability', 'test']] }), 'test'],
+    [() => makeHarness(), DEFAULT_NOTE]
+  ]) {
+    const h = setup();
+    h.api.setSecret('pair-secret-123');
+    h.api.enable();
+    armFreshness(h);
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+    h.api.scan();
+    assert.equal(h.requests.length, 1);
+    assert.deepEqual(JSON.parse(h.requests[0].details.data), { message: 'naber?', availability: expected });
+  }
+});
+
+test('pairing secret stays in GM values and out of the page', () => {
+  const h = makeHarness();
+  h.api.saveSecret('pair-secret-123');
+  h.api.setAvailability('Free now.');
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  complete(h.requests[0], 'Merhaba.');
+  assert.equal(h.gmValues.get('waar.pairingSecret'), 'pair-secret-123');
+  assert.doesNotMatch(JSON.stringify(h.fixture.statuses), /pair-secret-123/);
+  assert.equal(h.prompts.length, 0, 'no blocking native prompt is used');
+});
+
+// ---------------------------------------------------------------------------
+// Preview verification / mode transitions / burst FIFO
+// ---------------------------------------------------------------------------
+
+test('dry-run preview requires token, pause and recipient verification', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  const request = h.requests[0];
+  h.fixture.header = 'Alice Smith';
+  h.api.scan();
+  complete(request, 'Bu preview gösterilmemeli.');
+  assert.equal(h.api.state.lastPreview, null);
+  assert.equal(h.fixture.sendClicks, 0);
+});
+
+test('pending dry inference is aborted on Dry->Live and never promoted', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  const request = h.requests[0];
+  assert.equal(h.api.confirmLive(), true);
+  assert.equal(request.aborted, true);
+  assert.equal(h.api.state.pending, null);
+  complete(request, 'Eski yanıt.');
+  assert.equal(h.fixture.sendClicks, 0);
+  assert.equal(h.fixture.composerText, '');
+});
+
+test('re-enable, note change and mode change abort in-flight requests', () => {
+  for (const action of ['enable', 'note', 'live']) {
+    const h = makeHarness();
+    configure(h);
+    h.api.enable();
+    armFreshness(h);
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+    h.api.scan();
+    const request = h.requests[0];
+    if (action === 'enable') h.api.enable();
+    if (action === 'note') h.api.setAvailability('Now I am free.');
+    if (action === 'live') h.api.confirmLive();
+    assert.equal(request.aborted, true, `${action} must abort`);
+    complete(request, 'Ignore this.');
+    assert.equal(h.fixture.sendClicks, 0);
+  }
+});
+
+test('burst arrivals are queued FIFO, generated sequentially, and discarded on pause', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_B1`, 'bir'));
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_B2`, 'iki'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'one inference at a time');
+  complete(h.requests[0], 'Bir cevap.');
+  finishWait(h);
+  assert.equal(h.requests.length, 2, 'second message starts after first finishes');
+  assert.equal(JSON.parse(h.requests[1].details.data).message, 'iki');
+
+  const paused = makeHarness();
+  configure(paused);
+  paused.api.enable();
+  armFreshness(paused);
+  paused.api.confirmLive();
+  paused.fixture.rows.push(freshRow(paused.jid, `false_${paused.jid}_B1`, 'bir'));
+  paused.fixture.rows.push(freshRow(paused.jid, `false_${paused.jid}_B2`, 'iki'));
+  paused.api.scan();
+  paused.api.togglePause();
+  assert.equal(paused.api.state.queue.length, 0, 'queue discarded on pause');
+  complete(paused.requests[0], 'Bir cevap.');
+  assert.equal(paused.requests.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Freshness
+// ---------------------------------------------------------------------------
+
+test('backlog appended after enable is skipped', () => {
+  const h = makeHarness();
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(staleRow(h.jid, `false_${h.jid}_OLD1`, 'eski'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+});
+
+test('zoned ISO is compared against the exact enable instant', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h, 120000);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'yeni'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+
+  const tooSoon = makeHarness();
+  configure(tooSoon);
+  tooSoon.api.enable();
+  tooSoon.api.state.baselineAt = Date.now();
+  tooSoon.fixture.rows.push(makeRow(tooSoon.jid, `false_${tooSoon.jid}_M1`, {
+    text: 'çok yeni', timeISO: new Date(Date.now() - 1000).toISOString()
+  }));
+  tooSoon.api.scan();
+  assert.equal(tooSoon.requests.length, 0);
+});
+
+test('ambiguous minute readings are skipped; a single structurally valid older reading is accepted', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h, 120000);
+  h.fixture.rows.push(makeRow(h.jid, `false_${h.jid}_AMB`, {
+    text: 'eski tarih', prePlain: '[10:00, 11/25/2026]'
+  }));
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+
+  const single = makeHarness();
+  configure(single);
+  single.api.enable();
+  single.api.state.baselineAt = Date.now() - 200 * 24 * 3600 * 1000;
+  single.fixture.rows.push(makeRow(single.jid, `false_${single.jid}_ONE`, {
+    text: 'merhaba', prePlain: '[10:00 AM, 06/06/2026]'
+  }));
+  single.api.scan();
+  assert.equal(single.requests.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------
+
+test('chat switch cancels a delayed AI response', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  const request = h.requests[0];
+  const other = '14155550199@c.us';
+  h.fixture.paneKey = 'pane-B';
+  h.fixture.header = '+1 415 555 0199';
+  h.fixture.headerEl = { id: 'header-B' };
+  h.fixture.rows = [makeRow(other, `false_${other}_O1`, { text: 'hi' })];
+  h.api.scan();
+  assert.equal(request.aborted, true);
+  assert.equal(h.api.state.pending, null);
+  complete(request, 'Gönderilmemeli.');
+  assert.equal(h.fixture.sendClicks, 0);
+  assert.equal(h.fixture.composerText, '');
+});
+
+test('trusted navigation intent cancels even before the DOM snapshot changes (A->B->A)', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  const request = h.requests[0];
+  h.api.notifyNavigationIntent('trusted-pointer-chat-list');
+  h.api.notifyNavigationIntent('trusted-keyboard-navigation');
+  h.api.scan(); // still A
+  assert.equal(request.aborted, true);
+  complete(request, 'İptal edildi.');
+  assert.equal(h.fixture.sendClicks, 0);
+});
+
+test('composition start, beforeinput and typing cancel even with a blank composer', () => {
+  for (const trigger of ['composition', 'beforeinput', 'typing']) {
+    const h = makeHarness();
+    configure(h);
+    h.api.enable();
+    armFreshness(h);
+    h.api.confirmLive();
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+    h.api.scan();
+    const request = h.requests[0];
+    if (trigger === 'composition') h.api.notifyComposition('start');
+    if (trigger === 'beforeinput') h.api.notifyBeforeInput();
+    if (trigger === 'typing') h.api.notifyComposerActivity('I am typing');
+    assert.equal(request.aborted, true, `${trigger} must cancel`);
+    complete(request, 'Gönderilmemeli.');
+    assert.equal(h.fixture.sendClicks, 0);
+  }
+});
+
+test('captured root/header/composer identity changes cancel pending work', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+  h.api.scan();
+  const request = h.requests[0];
+  h.fixture.headerEl = { id: 'header-replaced' };
+  h.api.detectTransition();
+  assert.equal(request.aborted, true);
+});
+
+test('key repeat and synthetic gestures are ignored', () => {
+  const h = makeHarness();
+  h.api.deliverKey({ key: 'F8', repeat: true, isTrusted: true });
+  h.api.deliverKey({ key: 'F8', repeat: false, isTrusted: false });
+  assert.equal(h.api.state.paused, true, 'no repeated/untrusted key effect');
+  h.api.deliverClick({ isTrusted: false }, 'enable');
+  assert.equal(h.api.state.selectedJid, null, 'no synthetic arming');
+});
+
+// ---------------------------------------------------------------------------
+// Send pipeline
+// ---------------------------------------------------------------------------
+
+test('redrawn message is not answered twice', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  const id = `false_${h.jid}_M1`;
+  h.fixture.rows.push(freshRow(h.jid, id, 'tek mesaj'));
+  h.api.scan();
+  complete(h.requests[0], 'Tek cevap.');
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+  h.fixture.rows = [makeRow(h.jid, h.firstId, { text: 'eski mesaj' })];
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, id, 'tek mesaj'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+});
+
+test('no Send control before insertion; verified reference clicked after insertion (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  assert.equal(h.api.dom.getFooterSendControl(), null);
+  h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => { // React-like async mount after input
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Selam! Kısaca cevap verebilirim.');
+  h.triggerObserver();
+  assert.equal(h.composer.textContent, 'Selam! Kısaca cevap verebilirim.');
+  assert.ok(button && button.clicks >= 1, 'the exact captured button was clicked');
+  assert.equal(h.api.state.pending, null);
+});
+
+test('duplicate visible composer refuses insertion (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  const second = new El('div', { 'contenteditable': 'true', 'data-testid': 'conversation-composer', role: 'textbox' });
+  h.footer.appendChild(second);
+  h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  complete(h.requests[0], 'Bu yazılmamalı.');
+  assert.equal(h.composer.textContent, '');
+  assert.equal(second.textContent, '');
+});
+
+test('recipient changes after focus or insertion abort and clear only our own draft', () => {
+  for (const stage of ['focus', 'insert']) {
+    const h = makeHarness();
+    configure(h);
+    h.api.enable();
+    armFreshness(h);
+    h.api.confirmLive();
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+    h.api.scan();
+    const request = h.requests[0];
+    const change = () => {
+      h.fixture.header = 'Alice Smith';
+      h.fixture.headerEl = { id: 'header-other' };
+      h.fixture.sendControl = h.fixture.sendEl;
+    };
+    if (stage === 'focus') h.fixture.onFocus = change;
+    else h.fixture.onInsert = change;
+    complete(request, 'Gönderilmemeli.');
+    assert.equal(h.fixture.sendClicks, 0, `${stage}: no send`);
+    assert.equal(h.fixture.composerText, '', `${stage}: own draft cleared`);
+  }
+});
+
+test('composer ownership failure blocks send', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+  h.api.scan();
+  h.fixture.composerOwned = false;
+  complete(h.requests[0], 'Gönderilmemeli.');
+  assert.equal(h.fixture.sendClicks, 0);
+});
+
+test('plain-text body only: caption/media rows are ignored (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  h.addRow(`false_${h.jid}_M1`, null, { caption: 'sadece başlık', timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+});
+
+test('dry run previews exact recipient and reply without sending', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
+  h.api.scan();
+  complete(h.requests[0], 'Merhaba! Kısa bir not bıraktım.');
+  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.equal(view.preview.recipient, '14155550100');
+  assert.equal(view.preview.jid, '14155550100@c.us');
+  assert.equal(view.preview.reply, 'Merhaba! Kısa bir not bıraktım.');
+  assert.equal(h.fixture.sendClicks, 0);
+  assert.equal(h.fixture.composerText, '');
+});
+
+test('explorer plain-text wrapper is read without textContent fallback', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  h.addRow(`false_${h.jid}_M1`, 'merhaba', {
+    explorer: true, timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'merhaba');
+});
+
+test('2026 Send icon variant is accepted', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl('wds-ic-send-filled');
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Selam!');
+  h.triggerObserver();
+  assert.ok(button && button.clicks >= 1);
+});
+
+test('opaque bare message IDs fail closed without a verified named contact', () => {
+  const h = makeBrowserHarness();
+  h.header.removeChild(h.infoButton); // phone/title path only
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.addRow('BARE_OPAQUE_ID', 'merhaba', { timeISO: isoAgo(60000) });
+  assert.equal(h.api.enable(), false);
+  assert.match(h.api.state.lastError, /opaque|jid|recipient/i);
+  const view = h.fixtureStatuses ? h.fixtureStatuses[h.fixtureStatuses.length - 1] : null;
+  void view; // browser harness has no status fixture; reason is asserted above
+  h.api.scan();
+  assert.equal(h.requests.length, 0);
+});
+
+test('live mode sends synchronously after full verification', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'selam'));
+  h.api.scan();
+  complete(h.requests[0], 'Selam! Şu an kısaca cevap verebilirim.');
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+  assert.equal(h.fixture.composerText, '', 'composer is cleared by WhatsApp after the send');
+  assert.equal(h.fixture.clickedSendEl, h.fixture.sendEl);
+});
+
+test('duplicate or SVG main/header candidates fail closed (browser DOM)', () => {
+  const svgHarness = makeBrowserHarness();
+  svgHarness.body.appendChild(new El('svg', { id: 'main' }));
+  svgHarness.body.removeChild(svgHarness.main);
+  svgHarness.api.setSecret('pair-secret-123');
+  svgHarness.api.setAvailability('I can reply briefly.');
+  assert.equal(svgHarness.api.enable(), false);
+  assert.match(svgHarness.api.state.lastError, /pane|verify/i);
+
+  const duplicateRoot = makeBrowserHarness();
+  duplicateRoot.body.appendChild(new El('div', { id: 'main' }));
+  duplicateRoot.api.setSecret('pair-secret-123');
+  duplicateRoot.api.setAvailability('I can reply briefly.');
+  assert.equal(duplicateRoot.api.enable(), false);
+
+  const duplicateHeader = makeBrowserHarness();
+  duplicateHeader.header.appendChild(new El('header', { 'data-testid': 'conversation-header' }));
+  duplicateHeader.api.setSecret('pair-secret-123');
+  duplicateHeader.api.setAvailability('I can reply briefly.');
+  assert.equal(duplicateHeader.api.enable(), false);
+  assert.match(duplicateHeader.api.state.lastError, /header/i);
+});
+
+test('native contenteditable insertion requires the exact active editable', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  h.composer.focus = () => { /* never becomes document.activeElement */ };
+  complete(h.requests[0], 'Selam!');
+  assert.equal(h.composer.textContent, '', 'no blind fallback insertion');
+  assert.equal(button ? button.clicks : 0, 0, 'no send click without verified insertion');
+});
+
+test('a blocked FIFO is pumped on a later scan when the composer clears', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.state.queue.push('kuyrukta bekleyen mesaj');
+  h.fixture.composerText = 'kendi taslağım';
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'blocked while a draft exists');
+  h.fixture.composerText = '';
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'kuyrukta bekleyen mesaj');
+});
+
+test('HTTP 401/503 are reported usefully without exposing response bodies', () => {
+  for (const status of [401, 503]) {
+    const h = makeHarness();
+    configure(h);
+    h.api.enable();
+    armFreshness(h);
+    h.api.confirmLive();
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+    h.api.scan();
+    h.requests[0].onload({
+      status,
+      responseText: JSON.stringify({ reply: 'SIR_SECRET_OR_BODY' })
+    });
+    assert.equal(h.fixture.sendClicks, 0);
+    const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+    assert.match(view.error, /pairing secret|not ready|signed out/i);
+    assert.doesNotMatch(view.error, /SIR_SECRET_OR_BODY/);
+    assert.equal(h.api.state.lastPreview, null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Explicitly selected named 1:1 chat (user-approved display-name selection)
+// ---------------------------------------------------------------------------
+
+function nameHarness(label = 'Kişi bilgisi Ali Veli') {
+  return makeHarness({
+    header: 'Ali Veli',
+    headerInfoLabel: label,
+    rows: [makeRow('', 'BARE0', { text: 'eski', incoming: true })]
+  });
+}
+
+test('named active chat with opaque bare message IDs is accepted', () => {
+  const h = nameHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.selectedName, 'Ali Veli');
+  armFreshness(h);
+  h.fixture.rows.push(makeRow('', 'BARE1', {
+    text: 'merhaba', incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.fixture.sendClicks, 0); // still dry
+});
+
+test('English contact-info label variant works; group and mismatched labels fail', () => {
+  const english = nameHarness('Contact info Ali Veli');
+  configure(english);
+  assert.equal(english.api.enable(), true);
+
+  const group = makeHarness({
+    header: 'Ekip', headerInfoLabel: 'Grup bilgisi Ekip',
+    rows: [makeRow('120363999@g.us', 'false_120363999@g.us_G1', { text: 'hi' })]
+  });
+  configure(group);
+  assert.equal(group.api.enable(), false);
+  assert.match(group.api.state.lastError, /group/i);
+
+  const mismatch = nameHarness('Kişi bilgisi Başka Kişi');
+  configure(mismatch);
+  assert.equal(mismatch.api.enable(), false);
+});
+
+test('opaque rows with unprovable direction are skipped, never pause the chat', () => {
+  const h = makeHarness({
+    header: 'Ali Veli', headerInfoLabel: 'Kişi bilgisi Ali Veli',
+    rows: [
+      makeRow('', 'BARE0', { text: 'eski', directionKnown: false }),
+      makeRow('', 'BARE_OK', { text: 'eski 2', incoming: true })
+    ]
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true, 'one ambiguous row must not pause the chat');
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.lastError, '');
+  armFreshness(h);
+  h.fixture.rows.push(makeRow('', 'BARE1', {
+    text: 'merhaba', incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a valid incoming row still sends');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'merhaba');
+});
+
+test('duplicate anchor IDs fail closed', () => {
+  const h = makeHarness({
+    header: 'Ali Veli', headerInfoLabel: 'Kişi bilgisi Ali Veli',
+    rows: [
+      makeRow('', 'SAME', { text: 'a', incoming: true }),
+      makeRow('', 'SAME', { text: 'b', incoming: true })
+    ]
+  });
+  configure(h);
+  assert.equal(h.api.enable(), false);
+  assert.match(h.api.state.lastError, /anchor|ambiguous/i);
+});
+
+test('equal-title switch cancels via pane, header element, row key and anchors', () => {
+  const h = nameHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(makeRow('', 'BARE1', {
+    text: 'merhaba', incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  const request = h.requests[0];
+  // Same visible title, different conversation.
+  h.fixture.paneKey = 'pane-B';
+  h.fixture.headerEl = { id: 'header-B' };
+  h.fixture.chatRowKey = 'chat-row-B';
+  h.fixture.rows = [makeRow('', 'OTHER1', { text: 'hi', incoming: true })];
+  h.api.scan();
+  assert.equal(request.aborted, true);
+  assert.equal(h.api.state.paused, true);
+  complete(request, 'Gönderilmemeli.');
+  assert.equal(h.fixture.sendClicks, 0);
+});
+
+test('a chat-list position change alone does not cancel; ambiguous sidebar titles do', () => {
+  const h = nameHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.rows.push(makeRow('', 'BARE1', {
+    text: 'merhaba', incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  const request = h.requests[0];
+  h.fixture.chatRowKey = 'chat-row-B'; // WhatsApp reordered the sidebar
+  h.api.detectTransition();
+  assert.equal(request.aborted, false, 'reorder is not a chat switch');
+  assert.equal(h.api.state.paused, false);
+  h.fixture.sidebarTitleProblem = 'ambiguous-chat-list-rows';
+  h.api.detectTransition();
+  assert.equal(request.aborted, true, 'ambiguous titles fail closed');
+  assert.equal(h.api.state.paused, true);
+});
+
+test('changing the selected chat keeps the userscript in dry run', () => {
+  const h = nameHarness();
+  configure(h);
+  h.api.enable();
+  h.api.confirmLive();
+  assert.equal(h.api.state.dryRun, false);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.dryRun, true, 'mode must reset to dry after a new selection');
+});
+
+test('live day-first dotted timestamp grammar is accepted', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 200 * 24 * 3600 * 1000;
+  h.fixture.rows.push(makeRow(h.jid, `false_${h.jid}_DOT`, {
+    text: 'merhaba', prePlain: '[10:00, 06.06.2026]'
+  }));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+});
+
+test('active header accessible name alone verifies a named chat (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.header.removeChild(h.infoButton);
+  h.header.setAttribute('aria-label', 'Kişi bilgisi Ali Veli');
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.selectedName, 'Ali Veli');
+});
+
+test('conv-msg testid that disagrees with data-id fails closed (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.header.removeChild(h.infoButton);
+  h.header.setAttribute('aria-label', 'Kişi bilgisi Ali Veli');
+  const row = h.addRow('BARE1', 'merhaba', { timeISO: isoAgo(60000), noDirection: true });
+  row.setAttribute('data-testid', 'conv-msg-DIFFERENT');
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), false);
+});
+
+test('marker-only aria-label plus anchored title verifies the named contact (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.infoButton.setAttribute('aria-label', 'Kişi bilgisi'); // marker only, exact
+  h.infoButton.setAttribute('title', 'Kişi bilgisi');      // marker only, exact
+  h.infoButton.setAttribute('aria-labelledby', 'waar-profile-name');
+  const hiddenName = new El('span', { id: 'waar-profile-name', dir: 'auto', title: 'Ali Veli' });
+  h.header.appendChild(hiddenName);
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.selectedName, 'Ali Veli');
+});
+
+test('bare IDs with proven left alignment and stamped sender are accepted (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.addRow('BARE_LEFT', 'merhaba', {
+    noDirection: true, explorer: true, timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'merhaba');
+});
+
+test('centered geometry and self markers skip bare-ID rows without pausing (browser DOM)', () => {
+  const centered = makeBrowserHarness({ header: 'Ali Veli' });
+  centered.api.setSecret('pair-secret-123');
+  centered.api.setAvailability('I can reply briefly.');
+  const centeredRow = centered.addRow('BARE_CENTER', 'merhaba', {
+    noDirection: true, explorer: true,
+    rect: { left: 900, right: 983, width: 83, top: 0, bottom: 20, height: 20 }
+  });
+  centeredRow.children[0].children[0].setAttribute('data-pre-plain-text', '');
+  centeredRow.setAttribute('data-pre-plain-text', ''); // no stamp -> unknown
+  assert.equal(centered.api.enable(), true, 'ambiguous text is skipped, not fatal');
+  assert.equal(centered.api.state.paused, false);
+  armFreshness(centered);
+  centered.addRow('BARE_GOOD', 'selam', {
+    noDirection: true, explorer: true, sender: 'Ali Veli', timeISO: isoAgo(60000)
+  });
+  centered.api.scan();
+  assert.equal(centered.requests.length, 1, 'a proven incoming row still sends');
+
+  const selfMarked = makeBrowserHarness({ header: 'Ali Veli' });
+  selfMarked.api.setSecret('pair-secret-123');
+  selfMarked.api.setAvailability('I can reply briefly.');
+  const row = selfMarked.addRow('BARE_SELF', 'merhaba', { noDirection: true, explorer: true });
+  row.children[0].children[0].setAttribute('data-pre-plain-text', livePrePlain('You'));
+  assert.equal(selfMarked.api.enable(), true);
+  assert.equal(selfMarked.api.state.paused, false);
+  armFreshness(selfMarked);
+  selfMarked.api.scan();
+  assert.equal(selfMarked.requests.length, 0, 'self-marked text never triggers a reply');
+});
+
+test('contact title containing a colon matches by exact stamped suffix (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali: Veli' });
+  h.infoButton.setAttribute('aria-label', 'Kişi bilgisi');
+  h.infoButton.setAttribute('title', 'Kişi bilgisi');
+  h.infoButton.setAttribute('aria-labelledby', 'waar-profile-name');
+  h.header.appendChild(new El('span', { id: 'waar-profile-name', dir: 'auto', title: 'Ali: Veli' }));
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.addRow('BARE_COLON', 'merhaba', {
+    noDirection: true, explorer: true, sender: 'Ali: Veli', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+});
+
+test('live Waffle pattern: hidden wrong title and offscreen selected row still enable (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.title.setAttribute('title', 'Eski Yanlış');
+  h.title.visible = false;
+  h.header.querySelectorAll('[dir=auto]').forEach((node) => {
+    node.setAttribute('title', 'Eski Yanlış');
+    node.textContent = '';
+    node.visible = false;
+  });
+  const visibleDir = new El('span', { dir: 'auto' });
+  visibleDir.textContent = 'Waffle';
+  h.header.appendChild(visibleDir);
+  h.stableTitle.setAttribute('title', 'Waffle');
+  h.previewTitle.setAttribute('title', '5,1m');
+  h.chatRow.visible = false; // offscreen/collapsed but still the unique selection
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.selectedName, 'Waffle');
+});
+
+test('mismatch diagnostic reports both titles while staying fail-closed (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.stableTitle.setAttribute('title', 'Başka Kişi');
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), false);
+  assert.match(h.api.state.lastError, /header="Waffle"/);
+  assert.match(h.api.state.lastError, /Başka Kişi/);
+});
+
+test('modern glass panel keeps its head style and minimal aria-live status (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  assert.ok(panel, 'panel exists');
+  assert.equal(panel.getAttribute('data-waar-build'), '0.6.5');
+  assert.match(panel.getAttribute('aria-label') || '', /0\.6\.5/);
+  assert.equal(panel.getAttribute('class'), 'waar-panel');
+  const styleNode = h.head.children.find((node) => node.id === 'waar-panel-style');
+  assert.ok(styleNode, 'style id lives in head, not in the panel');
+  assert.match(styleNode.textContent, /backdrop-filter:blur/);
+  assert.match(styleNode.textContent, /linear-gradient/);
+  assert.match(styleNode.textContent, /border-radius:16px/);
+  assert.match(styleNode.textContent, /prefers-reduced-motion/);
+  assert.equal(panel.children[0].getAttribute('aria-live'), 'polite');
+  assert.doesNotMatch(panel.children[0].textContent, /color:#ffffff|data-waar-ui/);
+  assert.match(panel.children[0].textContent, /OFF|DRY RUN|LIVE/);
+});
+
+test('panel keeps the five main controls plus one model disclosure (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const buttons = panel.querySelectorAll('button');
+  assert.deepEqual(buttons.map((b) => b.textContent), [
+    'DRY mode', 'Live mode', 'Enable for this contact', 'Disable', 'Save secret',
+    'Model & effort', 'Close'
+  ]);
+  assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
+    /Pause|Resume|Confirm live|Back to dry run|Set availability|Save note/i);
+  const inputs = panel.querySelectorAll('input');
+  assert.equal(inputs.length, 1, 'only the pairing-secret field remains');
+  assert.equal(inputs[0].type, 'password');
+  assert.equal(panel.querySelectorAll('select').length, 2, 'Model and Effort selects');
+  const subPanel = panel.querySelectorAll('[class="waar-subpanel"]')[0];
+  assert.ok(subPanel, 'the disclosure hosts a styled sub-panel');
+  assert.equal(subPanel.style.display, 'none', 'closed by default');
+  assert.ok(buttons.every((b) => Number(b.tabIndex) === 0) && Number(inputs[0].tabIndex) === 0,
+    'keyboard focus order is preserved');
+});
+
+test('mode buttons and status chips show the active mode (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const buttons = panel.querySelectorAll('button');
+  const dry = buttons.find((b) => b.textContent === 'DRY mode');
+  const live = buttons.find((b) => b.textContent === 'Live mode');
+  const chips = () => panel.querySelectorAll('span').filter((s) =>
+    /^(Mode:|To:|Paired$|No secret$)/.test(s.textContent));
+
+  assert.doesNotMatch(dry.getAttribute('class'), /waar-active/);
+  assert.doesNotMatch(live.getAttribute('class'), /waar-active/);
+  assert.ok(chips().some((c) => c.textContent === 'Mode: OFF' && /waar-chip-off/.test(c.getAttribute('class'))));
+
+  h.api.enable();
+  assert.match(dry.getAttribute('class'), /waar-active/);
+  assert.doesNotMatch(live.getAttribute('class'), /waar-active/);
+  assert.ok(chips().some((c) => c.textContent === 'Mode: DRY' && /waar-chip-dry/.test(c.getAttribute('class'))));
+  assert.ok(chips().some((c) => /^To: (?!none$)/.test(c.textContent)), 'recipient chip');
+
+  h.api.goLive();
+  assert.doesNotMatch(dry.getAttribute('class'), /waar-active/);
+  assert.match(live.getAttribute('class'), /waar-active/);
+  assert.ok(chips().some((c) => c.textContent === 'Mode: LIVE' && /waar-chip-live/.test(c.getAttribute('class'))));
+
+  h.api.disable();
+  assert.doesNotMatch(dry.getAttribute('class'), /waar-active/);
+  assert.doesNotMatch(live.getAttribute('class'), /waar-active/);
+  assert.ok(chips().some((c) => c.textContent === 'Mode: OFF'));
+});
+
+test('Live mode is one deliberate step with a factual risk notice, no native dialog', () => {
+  const h = makeHarness();
+  h.api.enable();
+  assert.equal(h.api.state.dryRun, true);
+  assert.equal(h.api.goLive(), true, 'a single button switches to live');
+  assert.equal(h.api.state.dryRun, false);
+  assert.equal(h.api.state.liveArmed, undefined, 'no two-step arming state');
+  assert.equal(h.prompts.length, 0);
+  assert.match(SOURCE, /automated messaging can put your account at risk/i);
+  h.api.setDryMode();
+  assert.equal(h.api.state.dryRun, true, 'DRY mode button returns to dry run');
+});
+
+test('F8 toggles Enable/Disable, F9 focuses Enable, secret-field keys are ignored (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const buttons = panel.querySelectorAll('button');
+  const enableButton = buttons.find((b) => b.textContent === 'Enable for this contact');
+  const secretInput = panel.querySelectorAll('input')[0];
+  const key = (k, extra = {}) => ({ key: k, repeat: false, isTrusted: true, preventDefault() {}, ...extra });
+
+  h.api.deliverKey(key('F8'));
+  assert.equal(h.api.state.paused, false, 'F8 enables');
+  h.api.deliverKey(key('F8'));
+  assert.equal(h.api.state.paused, true, 'F8 disables');
+  assert.equal(h.api.state.selectedKey, '', 'Disable clears the selection');
+  assert.equal(h.api.state.dryRun, true);
+
+  h.api.deliverKey(key('F9'));
+  assert.equal(enableButton.focused, true, 'F9 focuses Enable');
+
+  h.api.deliverKey(key('F8'));
+  assert.equal(h.api.state.paused, false);
+  h.api.deliverKey(key('F8', { target: secretInput }));
+  assert.equal(h.api.state.paused, false, 'F8 ignored while the secret field is focused');
+  h.api.deliverKey(key('F9', { target: secretInput }));
+  assert.equal(enableButton.focused, true, 'F9 ignored while the secret field is focused');
+});
+
+// ---------------------------------------------------------------------------
+// Optional model / effort selection (0.6.1)
+// ---------------------------------------------------------------------------
+
+const MODEL_CATALOG = {
+  providers: [{ id: 'openai', label: 'OpenAI' }, { id: 'local', label: 'Local' }],
+  models: [
+    { provider: 'openai', slug: 'gpt-5', displayName: 'GPT 5', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    { provider: 'openai', slug: 'gpt-5-mini', displayName: 'GPT 5 Mini', efforts: ['minimal', 'xhigh'], defaultEffort: 'minimal' },
+    { provider: 'local', slug: 'local-no-effort', displayName: 'Local', efforts: [], defaultEffort: '' }
+  ]
+};
+
+test('the disclosure fetches /models with the pairing secret and repopulates efforts (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const [modelSelect, effortSelect] = panel.querySelectorAll('select');
+
+  h.api.openSubPanel();
+  assert.equal(h.modelRequests.length, 1, 'opening fetches the catalog');
+  const details = h.modelRequests[0].details;
+  assert.equal(details.method, 'GET');
+  assert.equal(details.url, 'http://127.0.0.1:8765/models');
+  assert.equal(details.anonymous, true);
+  assert.equal(details.redirect, 'error');
+  assert.equal(details.headers.Authorization, 'Bearer pair-secret-123');
+  assert.equal(details.data, undefined, 'no model catalog is sent back to the page');
+
+  completeModel(h, MODEL_CATALOG);
+  assert.deepEqual(modelSelect.children.map((o) => o.textContent), [
+    'Default', 'GPT 5 — gpt-5', 'GPT 5 Mini — gpt-5-mini', 'Local — local-no-effort'
+  ]);
+  assert.deepEqual(effortSelect.children.map((o) => o.value), ['']);
+  assert.equal(effortSelect.disabled, true, 'no selected model -> Default only');
+
+  modelSelect.value = 'gpt-5';
+  modelSelect.dispatchEvent(new FakeEvent('change'));
+  assert.deepEqual(effortSelect.children.map((o) => o.value), ['', 'low', 'medium', 'high']);
+  assert.equal(effortSelect.disabled, false);
+  assert.equal(h.gmValues.get('waar.model'), 'gpt-5');
+  assert.equal(h.gmValues.get('waar.provider'), 'openai');
+  assert.equal(h.gmValues.get('waar.effort'), '');
+  assert.match(panel.children[0].textContent, /Model: gpt-5 @openai \/ Default/);
+
+  modelSelect.value = 'gpt-5-mini';
+  modelSelect.dispatchEvent(new FakeEvent('change'));
+  assert.deepEqual(effortSelect.children.map((o) => o.value), ['', 'minimal', 'xhigh']);
+  assert.equal(h.gmValues.get('waar.effort'), '', 'effort resets when the model changes');
+  assert.equal(h.api.state.modelMeta['gpt-5-mini'].defaultEffort, 'minimal', 'defaultEffort remembered');
+
+  effortSelect.value = 'xhigh';
+  effortSelect.dispatchEvent(new FakeEvent('change'));
+  assert.equal(h.gmValues.get('waar.effort'), 'xhigh');
+  assert.match(panel.children[0].textContent, /Model: gpt-5-mini @openai \/ xhigh/);
+
+  h.api.closeSubPanel();
+  assert.equal(panel.querySelectorAll('[class="waar-subpanel"]')[0].style.display, 'none');
+});
+
+test('a model with no efforts leaves only Default and disables the effort select (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.openSubPanel();
+  completeModel(h, MODEL_CATALOG);
+  const [modelSelect, effortSelect] = h.body.querySelectorAll('select');
+
+  modelSelect.value = 'local-no-effort';
+  modelSelect.dispatchEvent(new FakeEvent('change'));
+  assert.deepEqual(effortSelect.children.map((o) => o.textContent), ['Default']);
+  assert.equal(effortSelect.disabled, true);
+  assert.equal(h.gmValues.get('waar.model'), 'local-no-effort');
+  assert.equal(h.gmValues.get('waar.provider'), 'local');
+
+  effortSelect.value = 'high'; // not a valid effort for this model
+  effortSelect.dispatchEvent(new FakeEvent('change'));
+  assert.equal(h.api.state.effort, '', 'invalid effort fails closed');
+  assert.equal(h.gmValues.get('waar.effort'), '');
+});
+
+test('optional /reply keys appear only for non-default selections', () => {
+  const plain = makeHarness();
+  configure(plain);
+  assert.deepEqual(sendOnce(plain), {
+    message: 'naber?', availability: 'I can reply briefly.'
+  });
+
+  const full = makeHarness({ gmValues: [
+    ['waar.model', 'gpt-5'], ['waar.provider', 'openai'], ['waar.effort', 'high']
+  ] });
+  configure(full);
+  assert.deepEqual(sendOnce(full), {
+    message: 'naber?', availability: 'I can reply briefly.',
+    model: 'gpt-5', provider: 'openai', effort: 'high'
+  });
+  assert.equal(full.modelRequests.length, 1, 'Enable also refreshes the catalog');
+
+  const effortOnly = makeHarness({ gmValues: [['waar.effort', 'minimal']] });
+  configure(effortOnly);
+  assert.deepEqual(sendOnce(effortOnly), {
+    message: 'naber?', availability: 'I can reply briefly.', effort: 'minimal'
+  });
+});
+
+test('a failed or invalid model list keeps the selection, warns safely and fails closed', () => {
+  const h = makeHarness({ gmValues: [
+    ['waar.model', 'gpt-5'], ['waar.provider', 'openai'], ['waar.effort', 'high']
+  ] });
+  configure(h);
+  h.api.enable();
+  failModel(h);
+  assert.equal(h.api.state.model, 'gpt-5', 'selection unchanged');
+  assert.equal(h.api.state.modelsUnavailable, true);
+  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.equal(view.modelUnavailable, true);
+  assert.deepEqual(sendOnce(h), {
+    message: 'naber?', availability: 'I can reply briefly.'
+  }, 'no optional keys while the catalog is unavailable');
+
+  const invalid = makeHarness();
+  configure(invalid);
+  invalid.api.enable();
+  completeModel(invalid, { models: [{ slug: 'x', provider: 'p', displayName: 'X' }] }); // no efforts array
+  assert.equal(invalid.api.state.modelsUnavailable, true);
+  assert.equal(invalid.api.state.model, '');
+
+  const browser = makeBrowserHarness();
+  browser.api.setSecret('pair-secret-123');
+  browser.api.openSubPanel();
+  failModel(browser);
+  const panel = browser.body.querySelectorAll('[role="group"]')[0];
+  assert.match(panel.children[0].textContent, /Model list unavailable; using companion default\./);
+});
+
+test('model shortcuts are ignored while a select is focused', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const modelSelect = panel.querySelectorAll('select')[0];
+  const key = (k, extra = {}) => ({ key: k, repeat: false, isTrusted: true, preventDefault() {}, ...extra });
+  h.api.deliverKey(key('F8', { target: modelSelect }));
+  assert.equal(h.api.state.paused, true, 'F8 is ignored in the Model select');
+  h.api.deliverKey(key('e', { target: modelSelect }));
+  assert.equal(h.api.state.paused, true, 'E is ignored in the Model select');
+});
+
+// ---------------------------------------------------------------------------
+// 0.6.2: stable chat binding, disclosure robustness, dry-run preview box
+// ---------------------------------------------------------------------------
+
+test('chat-list reorder with the same unique title never pauses a fresh message (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.goLive();
+  const stableRow = h.body.querySelectorAll('[role="row"][data-testid="chat-row-A"]')[0];
+  assert.ok(stableRow, 'selected sidebar row exists');
+  assert.equal(h.api.dom.getSelectedChatRowKey(), 'chat-row-A');
+  stableRow.setAttribute('data-testid', 'list-item-0'); // WhatsApp reorders on a new message
+  assert.equal(h.api.dom.getSelectedChatRowKey(), 'list-item-0');
+  assert.equal(h.api.dom.getSidebarTitleProblem(), '', 'title is still unique');
+  h.api.detectTransition();
+  assert.equal(h.api.state.paused, false, 'reorder must not pause');
+
+  h.addRow(`false_${h.jid}_REORD1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'the fresh message still generates a reply');
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Selam!');
+  h.triggerObserver();
+  assert.equal(h.composer.textContent, 'Selam!');
+  assert.ok(button && button.clicks >= 1, 'the reply was actually sent');
+});
+
+test('duplicate sidebar titles fail closed and block sending (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const chatList = h.body.querySelectorAll('#pane-side')[0];
+  const duplicate = new El('div', { role: 'row', 'data-testid': 'chat-row-DUP' });
+  duplicate.appendChild(new El('span', { title: '+1 415 555 0100' }));
+  chatList.appendChild(duplicate);
+  assert.equal(h.api.dom.getSidebarTitleProblem(), 'ambiguous-chat-list-rows');
+  h.api.detectTransition();
+  assert.equal(h.api.state.paused, true);
+  assert.match(h.api.state.lastError, /ambiguous/i);
+  h.api.enable();
+  assert.equal(h.api.state.paused, true, 'enable fails closed while ambiguous');
+  assert.match(h.api.state.lastError, /ambiguous/i);
+
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.addRow(`false_${h.jid}_DUP1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'no reply while the sidebar is ambiguous');
+});
+
+test('Model & effort opens on a trusted click while OFF and toggles on repeat clicks (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const disclosure = panel.querySelectorAll('button').find((b) => b.textContent === 'Model & effort');
+  const subPanel = panel.querySelectorAll('[class="waar-subpanel"]')[0];
+  assert.equal(h.api.state.paused, true, 'OFF');
+  assert.equal(subPanel.style.display, 'none');
+
+  trustedClick(disclosure);
+  assert.equal(h.api.state.subPanelOpen, true);
+  assert.equal(subPanel.style.display, 'flex', 'inline display overrides the stylesheet');
+  assert.equal(h.modelRequests.length, 1, 'catalog fetch attempted even while OFF');
+
+  trustedClick(disclosure);
+  assert.equal(subPanel.style.display, 'none', 'second click closes');
+  trustedClick(disclosure);
+  assert.equal(subPanel.style.display, 'flex', 'third click reopens');
+});
+
+test('Enter and Space activate the disclosure exactly once (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const disclosure = panel.querySelectorAll('button').find((b) => b.textContent === 'Model & effort');
+  const subPanel = panel.querySelectorAll('[class="waar-subpanel"]')[0];
+  const key = (name) => {
+    const event = { key: name, repeat: false, isTrusted: true, target: disclosure, preventDefault() { this.prevented = true; } };
+    return event;
+  };
+  for (const [name, expected] of [['Enter', 'flex'], ['Enter', 'none'], [' ', 'flex'], ['Spacebar', 'none']]) {
+    const event = key(name);
+    h.api.deliverKey(event);
+    assert.equal(event.prevented, true, `${name} is consumed, so no double native click`);
+    assert.equal(subPanel.style.display, expected, `${name} toggles once`);
+  }
+});
+
+test('the disclosure opens with empty disabled selects when unpaired or the catalog fails (browser DOM)', () => {
+  const h = makeBrowserHarness(); // no secret
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const disclosure = panel.querySelectorAll('button').find((b) => b.textContent === 'Model & effort');
+  const [modelSelect, effortSelect] = panel.querySelectorAll('select');
+  trustedClick(disclosure);
+  assert.equal(panel.querySelectorAll('[class="waar-subpanel"]')[0].style.display, 'flex');
+  assert.equal(h.modelRequests.length, 0, 'cannot fetch without a secret');
+  assert.deepEqual(modelSelect.children.map((o) => o.textContent), ['Default']);
+  assert.equal(modelSelect.disabled, true);
+  assert.equal(effortSelect.disabled, true);
+  assert.match(panel.children[0].textContent, /Model list unavailable; using companion default\./);
+
+  const failed = makeBrowserHarness();
+  failed.api.setSecret('pair-secret-123');
+  const fp = failed.body.querySelectorAll('[role="group"]')[0];
+  const fd = fp.querySelectorAll('button').find((b) => b.textContent === 'Model & effort');
+  trustedClick(fd);
+  failModel(failed);
+  const [failedModel, failedEffort] = fp.querySelectorAll('select');
+  assert.equal(failedModel.disabled, true);
+  assert.equal(failedEffort.disabled, true);
+  assert.match(fp.children[0].textContent, /Model list unavailable; using companion default\./);
+});
+
+test('dry-run reply appears only in the read-only preview box, never as HTML (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const wrap = panel.querySelectorAll('[class="waar-preview"]')[0];
+  const label = panel.querySelectorAll('[class="waar-preview-label"]')[0];
+  const box = panel.querySelectorAll('[class="waar-preview-text"]')[0];
+  assert.equal(wrap.style.display, 'none', 'hidden when no preview exists');
+  assert.equal(box.textContent, '');
+
+  h.addRow(`false_${h.jid}_PREV1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  const reply = '<img src=x onerror="this.title=1"> Merhaba <b>ali</b>';
+  complete(h.requests[0], reply);
+  assert.equal(h.api.state.dryRun, true, 'still in DRY mode');
+  assert.equal(wrap.style.display, 'block');
+  assert.equal(label.textContent, 'Dry-run message');
+  assert.equal(box.textContent, reply, 'exact preview text via textContent');
+  assert.equal(h.body.querySelectorAll('img').length, 0, 'no HTML injection from the reply');
+  const statusText = panel.children[0].textContent;
+  assert.match(statusText, /Preview ready/);
+  assert.doesNotMatch(statusText, /Merhaba <b>ali<\/b>/, 'full reply is not duplicated in the status');
+  assert.equal(h.composer.textContent, '', 'nothing was sent in dry run');
+
+  h.api.goLive();
+  assert.equal(wrap.style.display, 'none', 'hidden in LIVE to avoid a dry-run ambiguity');
+  assert.equal(box.textContent, '');
+});
+
+test('bounded Send wait: async mount is clicked; stale context aborts without send', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.autoSendControl = false;
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_W1`, 'selam'));
+  h.api.scan();
+  complete(h.requests[0], 'Selam!');
+  assert.equal(h.fixture.sendClicks, 0, 'no Send before the control mounts');
+  h.fixture.sendControl = h.fixture.sendEl;
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+
+  const stale = makeHarness();
+  configure(stale);
+  stale.api.enable();
+  armFreshness(stale);
+  stale.api.confirmLive();
+  stale.fixture.autoSendControl = false;
+  stale.fixture.rows.push(freshRow(stale.jid, `false_${stale.jid}_W1`, 'selam'));
+  stale.api.scan();
+  complete(stale.requests[0], 'Selam!');
+  stale.fixture.header = 'Alice Smith';
+  stale.fixture.sendControl = stale.fixture.sendEl;
+  finishWait(stale);
+  assert.equal(stale.fixture.sendClicks, 0);
+  assert.equal(stale.fixture.composerText, '');
+});
+
+test('timeout clears only the exact own draft; duplicate insertion never sends', () => {
+  const timed = makeHarness();
+  configure(timed);
+  timed.api.enable();
+  armFreshness(timed);
+  timed.api.confirmLive();
+  timed.fixture.autoSendControl = false;
+  timed.fixture.rows.push(freshRow(timed.jid, `false_${timed.jid}_W1`, 'selam'));
+  timed.api.scan();
+  complete(timed.requests[0], 'Selam!');
+  timed.api.state.sendWaitDeadline = Date.now() - 1;
+  finishWait(timed);
+  assert.equal(timed.fixture.sendClicks, 0);
+  assert.equal(timed.fixture.composerText, '');
+
+  const doubled = makeHarness();
+  configure(doubled);
+  doubled.api.enable();
+  armFreshness(doubled);
+  doubled.api.confirmLive();
+  doubled.fixture.rows.push(freshRow(doubled.jid, `false_${doubled.jid}_W1`, 'selam'));
+  doubled.api.scan();
+  const originalSet = doubled.api.dom.setElementText;
+  doubled.api.dom.setElementText = (el, text) => {
+    if (text === 'Selam!') originalSet(el, 'Selam!Selam!'); // Lexical-style duplicate
+    else originalSet(el, text);
+  };
+  complete(doubled.requests[0], 'Selam!');
+  finishWait(doubled);
+  assert.equal(doubled.fixture.sendClicks, 0, 'duplicated draft must never be sent');
+});
+
+test('async Lexical commit: no Send until exact draft text appears', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.api.confirmLive();
+  h.fixture.asyncCommit = true;
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_ASYNC`, 'selam'));
+  h.api.scan();
+  complete(h.requests[0], 'Şu an çalışıyorum, hemen yanıt veremiyorum.');
+  assert.equal(h.fixture.sendClicks, 0, 'nothing sent before the async commit');
+  assert.equal(h.fixture.composerText, '');
+  h.fixture.commitDraft();
+  finishWait(h);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+});
+
+test('virtualized first-row drop does not pause or cancel a normal incoming message', () => {
+  const h = makeHarness();
+  configure(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_V1`, 'bir'));
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_V2`, 'iki'));
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows = h.fixture.rows.slice(1); // virtualization drops the first row
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_V3`, 'üç')); // new stamped incoming
+  h.api.scan();
+  assert.equal(h.api.state.paused, false, 'same chat stays active');
+  assert.equal(h.api.state.lastError, '');
+  assert.equal(h.requests.length, 1);
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'üç');
+});
+
+test('total anchor gap still sends one genuinely fresh incoming row, never twice', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  // Virtualization removed the whole anchored tail; only a fresh row remains.
+  h.fixture.rows = [freshRow(h.jid, `false_${h.jid}_GAP1`, 'yeni mesaj')];
+  h.api.scan();
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.lastCancelReason, '', 'a gap must not cancel the chat');
+  assert.equal(h.requests.length, 1);
+  h.fixture.rows.push(staleRow(h.jid, `false_${h.jid}_OLD`, 'eski mesaj'));
+  h.api.scan();
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'no duplicate and no history catch-up');
+});
+
+test('stamp is primary direction: Furkan stamp is outgoing even at 36% left, Waffle stamp is incoming', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  // Outgoing long-text bubble at 36% of the lane (looks left) but stamped self.
+  h.addRow('OUT_LONG', 'uzun giden mesaj', {
+    noDirection: true, explorer: true, sender: 'Furkan GÖMÜK',
+    rect: { left: 885, right: 968, width: 83, top: 0, bottom: 20, height: 20 }
+  });
+  // Outgoing 78% right, also stamped self.
+  h.addRow('OUT_RIGHT', 'kısa giden', {
+    noDirection: true, explorer: true, sender: 'Furkan GÖMÜK',
+    rect: { left: 1300, right: 1383, width: 83, top: 0, bottom: 20, height: 20 }
+  });
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  const outgoingStamp = h.api.stampDirection({ senderLabel: 'Furkan GÖMÜK' }, 'Waffle');
+  assert.equal(outgoingStamp.known, true);
+  assert.equal(outgoingStamp.incoming, false);
+  assert.equal(outgoingStamp.source, 'stamp-other');
+  assert.equal(h.api.stampDirection({ senderLabel: '' }, 'Waffle').known, false);
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'outgoing rows must never be answered');
+  h.addRow('IN_WAFFLE', 'Gemini 3.1 pro abicim', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'Gemini 3.1 pro abicim');
+});
+
+test('stamp comparison ignores zero-width/bidi marks and case but stays an exact name match', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  const cases = [
+    ['Waffle', 'waffle', true],
+    ['  wAfFlE  ', 'Waffle', true],
+    ['\u200EWaffle\u200F', 'Waffle', true],
+    ['Waff\u200Ble', 'Waffle', true],
+    ['Waffle\n', 'Waffle', true],
+    ['Waffle Two', 'Waffle', false],
+    ['Furkan GÖMÜK', 'Waffle', false],
+    ['\u200BYOU\u200C', 'Waffle', null]
+  ];
+  for (const [sender, expected, incoming] of cases) {
+    const direction = h.api.stampDirection({ senderLabel: sender }, expected);
+    if (incoming === null) {
+      assert.equal(direction.known, false, `self marker ${JSON.stringify(sender)}`);
+    } else {
+      assert.equal(direction.known, true, `sender ${JSON.stringify(sender)}`);
+      assert.equal(direction.incoming, incoming, `sender ${JSON.stringify(sender)}`);
+    }
+  }
+});
+
+test('mixed-case Waffle stamp with invisible marks still generates (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.addRow('MIXED_CASE', 'yeni mesaj', {
+    noDirection: true, explorer: true, sender: '\u200EwAfFlE\u200F', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.lastBlocked, '');
+  assert.equal(h.requests.length, 1, 'generation started with the normalized stamp');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'yeni mesaj');
+});
+
+test('skip diagnostic escapes invisible characters and reports observed fields (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  const row = h.addRow('DIAG_HIDDEN', 'yeni mesaj', { noDirection: true, explorer: true });
+  row.children[0].children[0].setAttribute('data-pre-plain-text', '[20:35, 25.11.2026] \u200B: ');
+  row.setAttribute('data-pre-plain-text', '[20:35, 25.11.2026] \u200B: ');
+  h.api.scan();
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.requests.length, 0);
+  const status = h.body.querySelectorAll('.waar-status')[0].textContent;
+  assert.match(status, /Waiting: New message skipped: sender direction unproven/);
+  assert.match(status, /sender="\\u200b"/, 'the zero-width char is visible in the status');
+  assert.match(status, /expected="Waffle"/);
+  assert.match(status, /text=yes geom=left/);
+});
+
+test('exact live marker-only info button selects the named contact (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.dom.getHeaderInfoLabel(), 'Kişi bilgisi');
+  assert.equal(h.api.state.selectedName, 'Ali Veli');
+});
+
+test('stale/conflicting exact-button labels and joined legacy labels fail closed', () => {
+  const stale = makeBrowserHarness({ header: 'Ali Veli' });
+  stale.infoButton.setAttribute('aria-label', 'Kişi bilgisi Eski Kişi');
+  stale.api.setSecret('pair-secret-123');
+  stale.api.setAvailability('I can reply briefly.');
+  assert.equal(stale.api.enable(), false);
+
+  const group = makeBrowserHarness({ header: 'Ali Veli' });
+  group.infoButton.setAttribute('title', 'Grup bilgisi');
+  group.api.setSecret('pair-secret-123');
+  group.api.setAvailability('I can reply briefly.');
+  assert.equal(group.api.enable(), false);
+
+  const legacy = makeBrowserHarness({ header: 'Ali Veli' });
+  legacy.header.removeChild(legacy.infoButton);
+  legacy.header.setAttribute('aria-label', 'Kişi bilgisi | Kişi bilgisi Ali Veli');
+  legacy.api.setSecret('pair-secret-123');
+  legacy.api.setAvailability('I can reply briefly.');
+  assert.equal(legacy.api.enable(), false);
+});
+
+test('two-title selected row: exact name wins and a changing preview does not cancel (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  h.api.state.baselineAt = Date.now() - 120000;
+  assert.equal(h.api.confirmLive(), true);
+  h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  const request = h.requests[0];
+  h.previewTitle.setAttribute('title', 'Önce');
+  h.previewTitle.setAttribute('title', 'Son');
+  h.api.detectTransition();
+  h.api.scan();
+  assert.equal(request.aborted, false, 'preview text is not a switch signal');
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(request, 'Selam!');
+  assert.ok(button && button.clicks >= 1);
+});
+
+test('no exact title match on the selected row fails closed (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  h.stableTitle.setAttribute('title', 'Başka Kişi');
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), false);
+});
+
+test('non-text rows do not block named-contact verification (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.addRow('BARE_MEDIA', null, { noDirection: true, timeISO: isoAgo(60000) });
+  // Deleted/media rows can still expose a wrapper with text but no sender stamp.
+  h.addRow('BARE_FALLBACK', 'silinmiş mesajın yer tutucusu', {
+    noDirection: true, timeISO: isoAgo(60000)
+  });
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.lastError, '');
+  armFreshness(h);
+  h.addRow('BARE_GOOD', 'merhaba', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'the valid incoming Waffle text still sends');
+});
+
+// ---------------------------------------------------------------------------
+// 0.6.4/0.6.5: one unprovable row can never pause a verified 1:1 chat
+// ---------------------------------------------------------------------------
+
+test('one ambiguous text row is skipped while a fresh Waffle message still sends (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.addRow('WAFFLE_BASE', 'önceki mesaj', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(600000)
+  });
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  const ambiguous = h.addRow('AMBIG', 'yönü belirsiz ama yeni', {
+    noDirection: true, explorer: true, timeISO: isoAgo(60000)
+  });
+  ambiguous.children[0].children[0].setAttribute('data-pre-plain-text', '');
+  ambiguous.setAttribute('data-pre-plain-text', ''); // fresh text, no stamp, no direction
+  h.addRow('WAFFLE_FRESH', 'yeni gelen mesaj', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000)
+  });
+
+  h.api.scan();
+  assert.equal(h.api.state.paused, false, 'the bot must stay enabled');
+  assert.equal(h.api.state.lastError, '');
+  assert.match(h.api.state.lastBlocked, /sender direction unproven/, 'the skip is observable, not silent');
+  const status = h.body.querySelectorAll('.waar-status')[0];
+  assert.match(status.textContent, /Waiting: New message skipped: sender direction unproven/);
+  assert.match(status.textContent, /sender="\(empty\)"/, 'raw observed sender is reported');
+  assert.match(status.textContent, /expected="Waffle"/, 'expected name is reported');
+  assert.match(status.textContent, /text=yes geom=left/, 'body and geometry are reported');
+  assert.equal(h.requests.length, 1, 'exactly one reply, from the proven incoming row');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'yeni gelen mesaj');
+});
+
+test('impersonation-like quoted text stamped Waffle still counts as incoming (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  h.addRow('SELF_QUOTE', '> Waffle: ben senin mesajın gibi yazıyorum', {
+    noDirection: true, explorer: true, sender: 'Furkan GÖMÜK', timeISO: isoAgo(60000)
+  });
+  h.addRow('WAFFLE_QUOTE', '> Furkan GÖMÜK: önceki yanıtım\naynı şekilde yazan yeni mesaj', {
+    noDirection: true, explorer: true, sender: 'Waffle', timeISO: isoAgo(60000),
+    rect: { left: 1300, right: 1383, width: 83, top: 0, bottom: 20, height: 20 }
+  });
+  h.api.scan();
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.requests.length, 1, 'the self-stamped impostor text is never answered');
+  const message = JSON.parse(h.requests[0].details.data).message;
+  assert.match(message, /^> Furkan GÖMÜK: önceki yanıtım/);
+  assert.match(message, /aynı şekilde yazan yeni mesaj/);
+});
+
+test('exact live Waffle row shape starts generation even with non-text rows present (browser DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Waffle' });
+  // Same verified header shape as the live chat: exact marker button plus an
+  // anchored visible name, not a joined label.
+  h.infoButton.setAttribute('aria-label', 'Kişi bilgisi');
+  h.infoButton.setAttribute('title', 'Kişi bilgisi');
+  h.infoButton.setAttribute('aria-labelledby', 'waar-profile-name');
+  h.header.appendChild(new El('span', { id: 'waar-profile-name', dir: 'auto', title: 'Waffle' }));
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.goLive(), true, 'live mode as in the blocked session');
+  armFreshness(h);
+
+  // The four live rows with no strict text body / no sender stamp.
+  for (let i = 0; i < 4; i++) h.addRow(`NON_TEXT_${i}`, null, { noDirection: true });
+
+  const id = 'LIVE_BARE_ID_1';
+  const row = h.addRow(id, 'yeni gelen gerçek mesaj', {
+    noDirection: true, explorer: true, sender: 'Waffle'
+  });
+  row.setAttribute('data-testid', `conv-msg-${id}`);
+  const container = row.children[0].children[0];
+  container.setAttribute('data-pre-plain-text', container.getAttribute('data-pre-plain-text') + ' ');
+  assert.match(container.getAttribute('data-pre-plain-text'),
+    /^\[\d{1,2}:\d{2}, \d{2}\.\d{2}\.\d{4}\] Waffle: $/);
+  assert.equal(row.querySelector('time[datetime]'), null, 'freshness comes only from data-pre-plain-text');
+
+  h.api.scan();
+  assert.equal(h.api.state.paused, false, 'non-text rows must not pause the chat');
+  assert.equal(h.api.state.lastError, '');
+  assert.equal(h.requests.length, 1, 'generation started, not merely enabled');
+  assert.equal(JSON.parse(h.requests[0].details.data).message, 'yeni gelen gerçek mesaj');
+
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Selam!');
+  assert.equal(h.composer.textContent, 'Selam!');
+  assert.ok(button && button.clicks >= 1, 'the generated reply is actually sent');
+});
+
+test('Turkish Gönder send control is accepted (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.setAvailability('I can reply briefly.');
+  h.api.enable();
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.api.confirmLive();
+  h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) {
+      button = new El('button', { 'aria-label': 'Gönder' });
+      button.appendChild(new El('span', { 'data-icon': 'send' }));
+      h.footer.appendChild(button);
+    }
+    return originalSet(el, text);
+  };
+  complete(h.requests[0], 'Selam!');
+  assert.ok(button && button.clicks >= 1);
+});

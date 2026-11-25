@@ -1,0 +1,2280 @@
+// ==UserScript==
+// @name         WhatsApp One-Contact Auto-Reply (local companion, fail-closed)
+// @namespace    https://example.invalid/waar
+// @version      0.6.5
+// @description  Keyboard-operated, fail-closed auto-reply for ONE explicitly selected 1:1 chat (verified phone number or confirmed display name). Stable chat binding across chat-list reorder; simple DRY/Live controls, optional model/effort, F8 toggles Enable/Disable. Replies come from a local companion app, never from page tokens.
+// @match        https://web.whatsapp.com/*
+// @sandbox      DOM
+// @noframes
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @connect      127.0.0.1
+// @run-at       document-idle
+// ==/UserScript==
+
+/*
+ * AI access (setup docs carry the provider citations): OpenAI documents a
+ * supported "Sign in with ChatGPT" token-sharing flow for local apps with
+ * Responses API inference. The local companion owns that flow; this script
+ * holds no provider tokens and only POSTs {message, availability} to loopback
+ * with a separate local pairing secret. It never reads cookies or credentials
+ * from another login.
+ *
+ * Supported/fail-closed contract:
+ *  - @sandbox DOM keeps the script out of MAIN_WORLD; page code cannot see it.
+ *  - Only rendered DOM in the single visible HTML div#main is inspected; a
+ *    conflicting SVG id="main" or duplicate roots/headers fail closed. The
+ *    chat must stay open.
+ *  - Two supported, explicitly selected identities: (a) a phone-number-only
+ *    header whose rendered rows all carry the same direct numeric @c.us JID;
+ *    (b) a named 1:1 chat whose active header exposes exactly one contact-info
+ *    evidence (aria-label/title/aria-labelledby/[dir=auto] title on the active
+ *    header or its single profile button, "Kişi bilgisi <name>" / "Contact info
+ *    <name>") whose name matches the header title. Mode (b) allows opaque bare
+ *    message IDs only with explicit message-in/message-out classes or proven
+ *    unambiguous LTR bubble alignment plus a matching stamped sender; cosmetic
+ *    CSS hashes are never used. Groups, @lid, unknown servers, duplicate
+ *    anchors and conflicting identity evidence still fail closed. Rows without
+ *    a plain-text body or with unprovable direction are skipped (never replied
+ *    to), so one deleted/media/system row cannot pause the whole chat. Skips
+ *    are re-evaluated on every scan; a row that later gains a verified stamp
+ *    and text is not permanently suppressed. A skipped incoming row reports
+ *    the observed sender, expected name, text and geometry in the status.
+ *  - Any switch (even to an identical title) cancels via captured root/header/
+ *    composer/selected-chat-row, previous unique anchor IDs, and navigation
+ *    intent. Changing the selection resets to dry run.
+ *  - New rows must extend the anchored bottom tail and have positive timestamp
+ *    evidence: zoned <time datetime> compared to the exact enable instant, or
+ *    a minute-level "[HH:mm, M/D/YYYY]", "[HH:mm, D/M/YYYY]" or the live
+ *    Turkish day-first "[HH:mm, DD.MM.YYYY]" (optional AM/PM) whose plausible
+ *    readings are all after that instant and not in the future. One
+ *    structurally valid reading is used; two conflicting readings are skipped.
+ *    No history catch-up after gaps, disable, switch, typing or missing setup.
+ *  - Eligible messages use a bounded FIFO queue, one inference at a time; the
+ *    queue is discarded on disable, switch, typing, secret/mode changes,
+ *    and overflow is reported in the status.
+ *  - Plain text comes only from .copyable-text[data-pre-plain-text] >
+ *    span.selectable-text > span, or a confirmed .selectable-text.copyable-text
+ *    wrapper. No el.textContent fallback, captions, media or quoted bodies.
+ *  - Send: exactly one visible composer in the #main footer; no pre-existing
+ *    Send control (draft/attachment). After focus and after insertion the
+ *    epoch, root/header/composer references, own exact draft and a single
+ *    visible Send control ([data-icon="send"] / [data-icon="wds-ic-send-filled"]
+ *    inside button[aria-label="Send"]) are rechecked. The captured button
+ *    reference is clicked without requerying. Insertion uses the browser's
+ *    native insertText command on the confirmed active editable; there is no
+ *    blind textContent fallback. No bounded async Send-mount wait is used: if
+ *    the control is absent at the final check the exact own draft is cleared
+ *    and the send is abandoned. Live caveat: builds that mount Send only after
+ *    a React commit can miss a reply; a later message still works, but that
+ *    single reply is not retried.
+ *  - Live DOM evidence not verified: rendered times vs. true server send time;
+ *    background-tab throttling can delay detection and missing DOM fails shut.
+ */
+(function () {
+  'use strict';
+
+  if (typeof window === 'undefined' || !window) return;
+  if (window.top && window.top !== window) return;
+  if (typeof location === 'undefined' || !location) return;
+  if (location.protocol !== 'https:' || location.hostname !== 'web.whatsapp.com') return;
+
+  var BUILD = '0.6.5';
+  var COMPANION_URL = 'http://127.0.0.1:8765/reply';
+  var MODELS_URL = 'http://127.0.0.1:8765/models';
+  var SECRET_KEY = 'waar.pairingSecret';
+  var AVAILABILITY_KEY = 'waar.availability';
+  var MODEL_KEY = 'waar.model';
+  var EFFORT_KEY = 'waar.effort';
+  var PROVIDER_KEY = 'waar.provider';
+  var MODELS_ERROR = 'Model list unavailable; using companion default.';
+  var DEFAULT_AVAILABILITY = 'Şu anda çalışıyorum; en kısa sürede yanıtlayacağım.';
+  var LIVE_WARNING = 'Live mode sends messages automatically. WhatsApp says automated messaging can put your account at risk.';
+  var ANCHOR_SIZE = 5;
+  var MAX_PROCESSED = 1000;
+  var MAX_QUEUE = 20;
+  var TIMEOUT_MS = 20000;
+
+  var REASON_TEXT = {
+    'header-not-phone-number': 'The active chat cannot be verified as a phone number or as a confirmed named contact.',
+    'header-missing': 'The active conversation header is not available.',
+    'contact-info-missing': 'The active header has no unique contact-info button; the named contact cannot be verified.',
+    'group-chat-rejected': 'This is a group chat. Auto-reply is disabled.',
+    'message-direction-unknown': 'Incoming direction could not be proven from a stamped sender and LTR bubble alignment (or an explicit message-in class). Auto-reply stays off.',
+    'ambiguous-anchor-ids': 'Rendered rows have duplicate identifiers. The conversation cannot be verified safely.',
+    'selected-chat-row-changed': 'The selected chat in the conversation list changed. The pending reply was cancelled.',
+    'chat-list-row-missing': 'The conversation is not uniquely listed in the sidebar. Auto-reply stays off.',
+    'ambiguous-chat-list-rows': 'More than one sidebar row has the same title. The contact cannot be identified safely.',
+    'selected-chat-row-mismatch': 'The selected chat row does not match the active conversation title. Recipient cannot be verified.',
+    'opaque-message-id-unverifiable': 'Opaque message IDs are only supported for an explicitly selected named contact with visible message direction.',
+    'recipient-not-direct-numeric-jid': 'Visible rows are not a verified one-to-one phone-number chat (group, LID or unknown address).',
+    'conflicting-recipient-rows': 'Visible messages disagree about the recipient. Recipient cannot be verified.',
+    'main-pane-missing': 'The conversation pane is not available.',
+    'no-rendered-rows': 'There are no visible messages to verify.',
+    'unrecognized-data-id-row': 'A visible row has an unrecognised identifier. Recipient cannot be verified.',
+    'paused': 'Auto-reply is disabled. Press F8 or Enable to start.',
+    'availability-note-not-set': 'The availability note is not configured.',
+    'pairing-secret-not-set': 'Set the companion pairing secret first.',
+    'user-typing': 'You are typing or composing; the reply was cancelled.',
+    'draft-in-composer': 'There is a draft in the composer; nothing was sent.',
+    'send-control-not-available': 'No unique Send button appeared; the draft was cleared and nothing was sent.',
+    'draft-or-attachment-present': 'A draft or attachment is already present; nothing was sent.',
+    'draft-insertion-failed': 'The reply could not be typed into the verified composer; nothing was sent.',
+    'companion-unauthorized': 'The local companion rejected the pairing secret. Check the pairing secret in the controls. Response details are not shown.',
+    'companion-unavailable': 'The local companion is not ready or is signed out. Check the companion app. Response details are not shown.',
+    'companion-error': 'The local companion returned an error. Response details are not shown.',
+    'companion-timeout': 'The local companion did not answer in time. No message was sent.',
+    'companion-invalid-reply': 'The local companion returned no usable reply. Nothing was sent.',
+    'fresh-row-no-text': 'New message skipped: no verified plain text.',
+    'fresh-row-direction-unknown': 'New message skipped: sender direction unproven.',
+    'fresh-row-not-fresh': 'New message skipped: timestamp not fresh.'
+  };
+
+  // No native prompt() or confirm(): all controls are non-blocking panel UI.
+
+  function gmGet(key, fallback) {
+    try { return (typeof GM_getValue === 'function') ? GM_getValue(key, fallback) : fallback; }
+    catch (e) { return fallback; }
+  }
+  function gmSet(key, value) {
+    try { if (typeof GM_setValue === 'function') GM_setValue(key, value); } catch (e) { /* fail closed */ }
+  }
+  // The note has no editor in this build: reuse a stored note (1-500 chars) or
+  // persist one sensible default. It is sent once per request in the payload.
+  function resolveAvailability() {
+    var stored = String(gmGet(AVAILABILITY_KEY, '') || '').trim();
+    if (stored && stored.length <= 500) return stored;
+    var note = DEFAULT_AVAILABILITY;
+    gmSet(AVAILABILITY_KEY, note);
+    return note;
+  }
+  function reasonText(code) { return REASON_TEXT[code] || String(code || ''); }
+  function makeBeforeInput(inputType, data) {
+    var init = { bubbles: true, cancelable: true, inputType: inputType, data: data };
+    var event = null;
+    try {
+      event = (typeof InputEvent === 'function')
+        ? new InputEvent('beforeinput', init)
+        : new Event('beforeinput', init);
+    } catch (e) { return null; }
+    if (!event) return null;
+    if (event.inputType !== inputType) {
+      try { Object.defineProperty(event, 'inputType', { value: inputType }); } catch (e) { return null; }
+    }
+    return event;
+  }
+
+  var state = {
+    paused: true,
+    dryRun: true,
+    selectedJid: null,
+    selectedDigits: '',
+    selectedName: '',
+    selectedKey: '',
+    selectedRowKey: '',
+    selectedPaneKey: '',
+    availability: resolveAvailability(),
+    model: String(gmGet(MODEL_KEY, '') || ''),
+    effort: String(gmGet(EFFORT_KEY, '') || ''),
+    provider: String(gmGet(PROVIDER_KEY, '') || ''),
+    modelMeta: {},
+    modelsUnavailable: false,
+    modelsError: '',
+    modelsRequest: null,
+    subPanelOpen: false,
+    baselineAt: 0,
+    baselineIds: [],
+    anchor: [],
+    processed: new Set(),
+    gapSeen: new Set(),
+    queue: [],
+    queueOverflow: false,
+    epoch: 0,
+    pending: null,
+    userTyping: false,
+    composing: false,
+    programmaticInsert: false,
+    capturedRoot: null,
+    capturedHeader: null,
+    capturedComposer: null,
+    capturedHeaderAttrs: '',
+    capturedRowKey: '',
+    lastError: '',
+    lastCancelReason: '',
+    lastBlocked: '',
+    lastPreview: null
+  };
+
+  var els = {};
+  var lastViewJson = '';
+
+  // -------------------------------------------------------------------------
+  // Browser DOM adapter
+  // -------------------------------------------------------------------------
+
+  function findRoot() {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    var nodes = document.querySelectorAll('div#main'); // ignores a conflicting SVG id="main"
+    var found = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var tag = node.tag || (typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '');
+      if (tag === 'div' && isVisible(node)) found.push(node);
+    }
+    return found.length === 1 ? found[0] : null; // duplicates fail closed
+  }
+  function findHeader() {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    var root = findRoot();
+    if (!root) return null;
+    var found = [];
+    var candidates = root.querySelectorAll('[data-testid="conversation-header"]');
+    if (!candidates.length) candidates = root.querySelectorAll('header');
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisible(candidates[i])) found.push(candidates[i]);
+    }
+    return found.length === 1 ? found[0] : null; // duplicate headers fail closed
+  }
+  function findComposer() {
+    var root = findRoot();
+    if (!root || !root.querySelector) return null;
+    return root.querySelector('[data-testid="conversation-composer"][contenteditable="true"]') ||
+      root.querySelector('footer [contenteditable="true"]') ||
+      root.querySelector('[contenteditable="true"][role="textbox"]') ||
+      root.querySelector('[contenteditable="true"]');
+  }
+  function isVisible(el) {
+    if (!el) return false;
+    if (el.closest && el.closest('[role="dialog"], [data-testid*="modal"], [aria-hidden="true"]')) return false;
+    if (typeof el.getClientRects === 'function') return el.getClientRects().length > 0;
+    if ('offsetParent' in el) return el.offsetParent !== null;
+    return true;
+  }
+  function findFooterComposer() {
+    var root = findRoot();
+    if (!root || !root.querySelectorAll) return null;
+    var nodes = root.querySelectorAll('footer [contenteditable="true"]');
+    if (!nodes.length) nodes = root.querySelectorAll('[data-testid="conversation-footer"] [contenteditable="true"]');
+    var found = [];
+    for (var i = 0; i < nodes.length; i++) {
+      if (isVisible(nodes[i]) && root.contains(nodes[i])) found.push(nodes[i]);
+    }
+    return found.length === 1 ? found[0] : null; // duplicated composer -> null
+  }
+  function findFooterSendControl() {
+    var root = findRoot();
+    var composer = findFooterComposer();
+    if (!root || !composer) return null;
+    var footer = composer.closest('footer') || composer.closest('[data-testid="conversation-footer"]') ||
+      composer.parentElement;
+    if (!footer || !root.contains(footer)) return null;
+    var candidates = [];
+    var icons = footer.querySelectorAll('[data-icon="send"]');
+    var filled = footer.querySelectorAll('[data-icon="wds-ic-send-filled"]');
+    var labelled = footer.querySelectorAll('[aria-label="Send"]');
+    var turkish = footer.querySelectorAll('[aria-label="Gönder"]');
+    var groups = [icons, filled, labelled, turkish];
+    for (var g = 0; g < groups.length; g++) {
+      for (var i = 0; i < groups[g].length; i++) {
+        var node = groups[g][i];
+        var control = node.closest('button') || node.closest('[role="button"]') || node;
+        if (control && footer.contains(control) && isVisible(control) && candidates.indexOf(control) === -1) {
+          candidates.push(control);
+        }
+      }
+    }
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+  function plainTextBody(el) {
+    var containers = el.querySelectorAll('.copyable-text[data-pre-plain-text]');
+    for (var i = 0; i < containers.length; i++) {
+      var selectable = containers[i].querySelector('span.selectable-text');
+      var inner = selectable && selectable.querySelector('span');
+      if (inner) {
+        return {
+          text: inner.textContent || '',
+          pre: containers[i].getAttribute('data-pre-plain-text') || ''
+        };
+      }
+    }
+    var direct = el.querySelector('.selectable-text.copyable-text');
+    if (direct) {
+      return { text: direct.textContent || '', pre: el.getAttribute('data-pre-plain-text') || '' };
+    }
+    return { text: '', pre: '' }; // no textContent fallback
+  }
+  function renderedRows() {
+    var root = findRoot();
+    if (!root || !root.querySelectorAll) return [];
+    var nodes = root.querySelectorAll('[data-id]');
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var dataId = el.getAttribute('data-id') || '';
+      var testId = el.getAttribute('data-testid') || '';
+      var convMatch = /^conv-msg-(.+)$/.exec(testId);
+      var m = /^(true|false)_([^_]+)_(.+)$/.exec(dataId);
+      var fromMe = m ? m[1] === 'true' : false;
+      var jid = m ? m[2] : '';
+      var className = typeof el.className === 'string' ? el.className : '';
+      var isIn = /\bmessage-in\b/.test(className);
+      var isOut = /\bmessage-out\b/.test(className);
+      var directionKnown = isIn || isOut;
+      var body = plainTextBody(el);
+      var timeEl = el.querySelector('time[datetime]');
+      out.push({
+        id: dataId || ('unparsed-row-' + i),
+        dataId: dataId,
+        stableTestId: convMatch ? convMatch[1] : '',
+        testIdMismatch: !!convMatch && convMatch[1] !== dataId,
+        jid: jid,
+        fromMe: fromMe,
+        hasText: !!body.text.trim(),
+        directionClass: className,
+        directionKnown: directionKnown,
+        geometry: rowGeometry(el),
+        senderLabel: senderFromPrePlain(body.pre || el.getAttribute('data-pre-plain-text')),
+        incoming: isIn && !isOut && (!m || !fromMe),
+        text: body.text,
+        timeISO: timeEl ? (timeEl.getAttribute('datetime') || '') : '',
+        prePlain: body.pre || el.getAttribute('data-pre-plain-text') || '',
+        element: el
+      });
+    }
+    return out;
+  }
+  function findHeaderEvidence() {
+    var header = api.dom.getHeaderElement();
+    if (!header || !header.getAttribute) return null;
+
+    // Exact live DOM path: categorical marker only. The name comes from the
+    // independent rendered header title, never from a parsed/joined ARIA label.
+    var exact = header.querySelectorAll
+      ? header.querySelectorAll('button[data-testid="conversation-info-header-button"]') : [];
+    if (exact.length > 1) return null;
+    if (exact.length === 1) {
+      var button = exact[0];
+      var values = [button.getAttribute('aria-label'), button.getAttribute('title')]
+        .filter(function (value) { return !!value; });
+      if (!values.length) return null;
+      for (var v = 0; v < values.length; v++) {
+        if (isGroupMarker(values[v])) return null;
+        if (!isContactMarker(values[v])) return null; // stale/conflicting alt label
+      }
+      return { label: values[0], name: normalizeName(api.dom.getHeaderTitle()), exact: true };
+    }
+
+    // Legacy fallback for builds without the exact testid.
+    var pattern = MARKER_ONLY;
+    var found = [];
+
+    function consider(node) {
+      var label = node.getAttribute('aria-label') || '';
+      var title = node.getAttribute('title') || '';
+      var labelled = '';
+      var labelledBy = node.getAttribute('aria-labelledby');
+      if (labelledBy && typeof document !== 'undefined') {
+        var ids = labelledBy.split(/\s+/);
+        for (var j = 0; j < ids.length; j++) {
+          var referenced = document.getElementById ? document.getElementById(ids[j]) : null;
+          if (!referenced && document.querySelectorAll) {
+            var matches = document.querySelectorAll('[id="' + ids[j] + '"]');
+            referenced = matches.length === 1 ? matches[0] : null;
+          }
+          if (referenced) {
+            labelled += ' ' + String(referenced.getAttribute('title') ||
+              referenced.textContent || '').trim();
+          }
+        }
+        labelled = labelled.trim();
+      }
+      var combined = [label, labelled, title].filter(Boolean).join(' | ');
+      if (!pattern.test(combined)) return;
+      var name = '';
+      var sources = [title, labelled, label]; // anchored full strings first
+      for (var i = 0; i < sources.length; i++) {
+        var candidateName = anchoredName(sources[i]);
+        if (candidateName) { name = candidateName; break; }
+      }
+      if (!name && labelled && !MARKER_ONLY.test(labelled)) name = normalizeName(labelled);
+      if (!name && combined.indexOf('|') === -1 && node.querySelectorAll) {
+        var dirNodes = node.querySelectorAll('[dir="auto"][title]');
+        if (!dirNodes.length) dirNodes = node.querySelectorAll('[dir="auto"]');
+        for (var d = 0; d < dirNodes.length; d++) {
+          var dirTitle = dirNodes[d].getAttribute('title') || (dirNodes[d].textContent || '').trim();
+          if (dirTitle && !MARKER_ONLY.test(dirTitle)) { name = normalizeName(dirTitle); break; }
+        }
+      }
+      found.push({ label: combined, name: name });
+    }
+
+    consider(header); // active header itself: UIA name may live here
+    if (header.querySelectorAll) {
+      var selectors = [
+        'button[data-testid="conversation-info-header-button"]',
+        'button[aria-labelledby]',
+        'button[title]',
+        'button[aria-label]',
+        '[dir="auto"][title]'
+      ];
+      var nodes = [];
+      for (var s = 0; s < selectors.length; s++) {
+        var foundNodes = header.querySelectorAll(selectors[s]);
+        for (var f = 0; f < foundNodes.length; f++) {
+          if (nodes.indexOf(foundNodes[f]) === -1) nodes.push(foundNodes[f]);
+        }
+      }
+      for (var n = 0; n < nodes.length; n++) consider(nodes[n]);
+    }
+    var named = [];
+    for (var n0 = 0; n0 < found.length; n0++) if (found[n0].name) named.push(found[n0]);
+    var candidates = named.length ? named : found; // marker-only hints never override a name
+    var unique = [];
+    for (var k = 0; k < candidates.length; k++) {
+      var duplicate = false;
+      for (var u = 0; u < unique.length; u++) {
+        if (unique[u].label === candidates[k].label) { duplicate = true; break; }
+      }
+      if (!duplicate) unique.push(candidates[k]);
+    }
+    return unique.length === 1 ? unique[0] : null; // ambiguous -> fail closed
+  }
+  function selectedChatRowNode() {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    var groups = [
+      document.querySelectorAll('#pane-side [aria-selected="true"]'),
+      document.querySelectorAll('[data-testid="chat-list"] [aria-selected="true"]'),
+      document.querySelectorAll('[aria-selected="true"]')
+    ];
+    var found = [];
+    for (var g = 0; g < groups.length && found.length <= 1; g++) {
+      for (var i = 0; i < groups[g].length; i++) {
+        // Presence/uniqueness, not viewport visibility: the selected row can be
+        // collapsed or offscreen in the user's layout but still be the selection.
+        if (groups[g][i] && found.indexOf(groups[g][i]) === -1) found.push(groups[g][i]);
+      }
+    }
+    return found.length === 1 ? found[0] : null;
+  }
+  function selectedChatRowKey() {
+    var node = selectedChatRowNode();
+    if (!node) return '';
+    var row = (typeof node.closest === 'function' && node.closest('[role="row"][data-testid]')) || null;
+    if (!row || !row.getAttribute) return ''; // no stable id -> fail closed, never use textContent
+    return String(row.getAttribute('data-testid') || '');
+  }
+  function selectedChatRowTitles() {
+    var node = selectedChatRowNode();
+    if (!node || !node.querySelectorAll) return [];
+    var titles = node.querySelectorAll('[title]');
+    var values = [];
+    for (var i = 0; i < titles.length; i++) {
+      var value = normalizeName(titles[i].getAttribute('title'));
+      if (value && values.indexOf(value) === -1) values.push(value);
+    }
+    return values;
+  }
+  function selectedChatRowTitle() {
+    var node = selectedChatRowNode();
+    if (!node || !node.querySelectorAll) return '';
+    var expected = normalizeName(api.dom.getHeaderTitle());
+    if (!expected) return '';
+    var titles = node.querySelectorAll('[title]');
+    var matches = [];
+    for (var t = 0; t < titles.length; t++) {
+      var value = normalizeName(titles[t].getAttribute('title'));
+      if (value === expected && matches.indexOf(value) === -1) matches.push(value);
+    }
+    return matches.length === 1 ? matches[0] : ''; // one exact match; other [title] values may change
+  }
+  // Sidebar binding by exact title, not by list position. Reordering rows on a
+  // new message keeps the same title; zero or several exact rows fail closed.
+  function sidebarTitleProblem() {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return 'chat-list-row-missing';
+    var title = normalizeName(api.dom.getHeaderTitle());
+    if (!title) return 'header-missing';
+    var lists = document.querySelectorAll('#pane-side');
+    if (!lists.length) lists = document.querySelectorAll('[data-testid="chat-list"]');
+    var list = null;
+    for (var i = 0; i < lists.length; i++) {
+      if (lists.length === 1 || isVisible(lists[i])) { list = lists[i]; break; }
+    }
+    if (!list || !list.querySelectorAll) return 'chat-list-row-missing';
+    var titled = list.querySelectorAll('[title]');
+    var rows = [];
+    for (var t = 0; t < titled.length; t++) {
+      if (normalizeName(titled[t].getAttribute('title')) !== title) continue;
+      var row = titled[t].closest
+        ? titled[t].closest('[role="row"], [aria-selected], [data-testid*="chat-row"]') : null;
+      var anchor = row || titled[t];
+      if (rows.indexOf(anchor) === -1) rows.push(anchor);
+    }
+    if (!rows.length) return 'chat-list-row-missing';
+    if (rows.length !== 1) return 'ambiguous-chat-list-rows';
+    return '';
+  }
+  function headerAttrs() {
+    var header = api.dom.getHeaderElement();
+    if (!header || !header.getAttribute) return '';
+    return [
+      header.getAttribute('title'),
+      header.getAttribute('data-testid'),
+      header.getAttribute('aria-label'),
+      api.dom.getHeaderInfoLabel()
+    ].join('|');
+  }
+
+  var browserDom = {
+    getHeaderTitle: function () {
+      var header = findHeader();
+      if (!header) return '';
+      // Live UI: the visible rendered name is in [dir=auto]. A span[title] in
+      // the header can be hidden/stale, so it must not win.
+      if (header.querySelectorAll) {
+        var dirNodes = header.querySelectorAll('[dir="auto"]');
+        for (var i = 0; i < dirNodes.length; i++) {
+          if (!isVisible(dirNodes[i])) continue;
+          var value = (dirNodes[i].textContent || dirNodes[i].getAttribute('title') || '').trim();
+          if (value && !MARKER_ONLY.test(value)) return normalizeName(value);
+        }
+      }
+      var titleEl = header.querySelector('[data-testid="conversation-header-title"]') ||
+        header.querySelector('.chat-title') ||
+        header.querySelector('span[title]');
+      if (titleEl && isVisible(titleEl)) {
+        var text = (titleEl.textContent || titleEl.getAttribute('title') || '').trim();
+        if (text && !MARKER_ONLY.test(text)) return normalizeName(text);
+      }
+      return normalizeName(header.textContent || '');
+    },
+    getHeaderElement: findHeader,
+    getHeaderInfoLabel: function () {
+      var evidence = findHeaderEvidence();
+      return evidence ? evidence.label : '';
+    },
+    getHeaderContactName: function () {
+      var evidence = findHeaderEvidence();
+      return evidence ? evidence.name : '';
+    },
+    getSelectedChatRowKey: selectedChatRowKey,
+    getSelectedChatRowTitle: selectedChatRowTitle,
+    getSelectedChatRowTitles: selectedChatRowTitles,
+    getSidebarTitleProblem: sidebarTitleProblem,
+    getMainRoot: findRoot,
+    getPaneKey: function () {
+      var root = findRoot();
+      // Stable chat identity only: header title + root testid. A chat-list
+      // position (list-item-N) is never part of the key: WhatsApp reorders
+      // the sidebar when a new message arrives, which is not a chat switch.
+      return String(api.dom.getHeaderTitle() || '') + '|' +
+        ((root && root.getAttribute && root.getAttribute('data-testid')) || '');
+    },
+    getRenderedRows: renderedRows,
+    getComposer: findComposer,
+    getFooterComposer: findFooterComposer,
+    getFooterSendControl: findFooterSendControl,
+    getElementText: function (el) { return el ? String(el.textContent || '') : ''; },
+    focusElement: function (el) { if (el && el.focus) el.focus(); },
+    setElementText: function (el, text) {
+      if (!el) return false;
+      if (el.focus) el.focus();
+      if (!document.activeElement || !api.dom.isSameNode(document.activeElement, el)) return false;
+      var value = String(text);
+      try {
+        var range = document.createRange();
+        if (range.selectNodeContents) range.selectNodeContents(el);
+        if (range.collapse) range.collapse(false);
+        var selection = (window.getSelection && window.getSelection()) || null;
+        if (selection && selection.removeAllRanges) {
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+      } catch (e) { /* selection is best effort; the event still targets the exact editable */ }
+      var event = makeBeforeInput('insertText', value);
+      if (!event) return false;
+      el.dispatchEvent(event);
+      // Lexical preventDefault()s and commits asynchronously. Acceptance is
+      // proven by dispatching to the exact active editable, not by an
+      // immediate textContent read; waitForDraftText verifies the exact text.
+      return true;
+    },
+    clickElement: function (el) { if (el && el.click) el.click(); },
+    watchFooter: function (callback) {
+      var root = findRoot();
+      var composer = findFooterComposer();
+      if (!root || !composer || typeof MutationObserver !== 'function') return function () {};
+      var footer = composer.closest('footer') || composer.closest('[data-testid="conversation-footer"]') || root;
+      var observer = new MutationObserver(function () {
+        if (footer && footer.closest && footer.closest('[data-waar-ui]')) return;
+        callback();
+      });
+      observer.observe(footer, { childList: true, subtree: true, attributes: true });
+      return function () { observer.disconnect(); };
+    },
+    isSameNode: function (a, b) {
+      if (!a || !b) return a === b;
+      return typeof a.isSameNode === 'function' ? a.isSameNode(b) : a === b;
+    },
+    isComposerOwnedByPane: function () {
+      var root = findRoot(); var composer = findFooterComposer();
+      return !!(root && composer && root.contains(composer));
+    },
+    getComposerText: function () {
+      var composer = findFooterComposer();
+      return composer ? String(composer.textContent || '').trim() : '';
+    },
+    renderStatus: function (view) {
+      if (!els.status) return;
+      var mode = view.paused ? 'OFF' : (view.dryRun ? 'DRY RUN' : 'LIVE');
+      var lines = [
+        mode + ' (v' + BUILD + ')',
+        view.recipient
+          ? 'To: ' + (view.name ? view.name + ' (1:1)' : '+' + view.recipient)
+          : 'To: none',
+        'Pairing: ' + (view.pairingSet ? 'ready' : 'not set'),
+        'Note: ' + (view.availability ? view.availability.slice(0, 72) : 'not set'),
+        view.model
+          ? 'Model: ' + view.model + (view.provider ? ' @' + view.provider : '') +
+            (view.effort ? ' / ' + view.effort : ' / Default')
+          : 'Model: companion default'
+      ];
+      if (view.modelUnavailable) lines.push(MODELS_ERROR);
+      if (!view.paused && !view.dryRun) lines.push(LIVE_WARNING); // factual risk, no prompt
+      if (view.preview) lines.push('Preview ready'); // full text lives in the read-only box
+      if (view.blocked) lines.push('Waiting: ' + view.blocked);
+      if (view.error) lines.push('Stopped: ' + view.error);
+      if (view.cancelReason) lines.push('Cancelled: ' + view.cancelReason);
+      els.status.textContent = lines.join('\n'); // untrusted text is never parsed as HTML
+      els.status.style.whiteSpace = 'pre-line';
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // Identity / freshness helpers (fail closed)
+  // -------------------------------------------------------------------------
+
+  function normalizePhoneHeader(value) {
+    var s = String(value == null ? '' : value).trim();
+    if (!s) return null;
+    var digits = s.replace(/[\s+()\-.\u00a0]/g, '');
+    if (!/^\d+$/.test(digits)) return null;
+    if (digits.length < 7 || digits.length > 15) return null;
+    return digits;
+  }
+  function canonicalDirectJid(jid) {
+    var m = /^(\d{7,15})@c\.us$/.exec(String(jid || ''));
+    return m ? m[1] : null;
+  }
+  function failed(reason) { return { ok: false, reason: reason }; }
+
+  // A row that is not an eligible text candidate (no plain-text body) or whose
+  // direction cannot be proven is skipped for this snapshot only. Never record
+  // its ID: WhatsApp re-renders rows, and a row seen half-built must still be
+  // able to become a valid incoming message on the next scan.
+  function markUnverifiable(row) {
+    row.hasText = false;
+    row.directionKnown = false;
+  }
+
+  function documentIsLtr() {
+    return !document.documentElement || !document.documentElement.dir ||
+      String(document.documentElement.dir).toLowerCase() !== 'rtl';
+  }
+  function senderFromPrePlain(pre) {
+    var end = String(pre || '').indexOf(']');
+    if (end < 0) return '';
+    return String(pre).slice(end + 1).replace(/\s*:\s*$/, '').replace(/\s+/g, ' ').trim();
+  }
+  function rowGeometry(el) {
+    var root = api.dom.getMainRoot();
+    if (!el || !el.getBoundingClientRect || !root || !root.getBoundingClientRect) return '';
+    var container = el.querySelector('[data-testid="msg-container"]');
+    if (!container && el.getAttribute && el.getAttribute('data-testid') === 'msg-container') container = el;
+    if (!container || !container.getBoundingClientRect) return '';
+    var rect = container.getBoundingClientRect();
+    var lane = el.getBoundingClientRect && el.getBoundingClientRect();
+    if (!lane || !lane.width) lane = root.getBoundingClientRect(); // full-width lane fallback
+    if (!rect.width || !lane.width) return '';
+    var leftOffset = (rect.left - lane.left) / lane.width;
+    var rightOffset = (lane.right - rect.right) / lane.width;
+    if (leftOffset >= 0 && leftOffset < 0.30 && rightOffset > 0.40) return 'left';
+    if (rightOffset >= 0 && rightOffset < 0.30 && leftOffset > 0.40) return 'right';
+    return ''; // centered/ambiguous -> never infer direction
+  }
+  // Stamp is the primary direction evidence in the live UI: the rendered
+  // pre-plain-text sender is exact (incoming == selected title, outgoing ==
+  // any other stamp such as the user's own name). Bubble geometry is only
+  // corroboration and is never required, because short outgoing bubbles can
+  // also start far left. WhatsApp/React can inject zero-width and bidi format
+  // marks and vary casing, so comparison ignores those while still requiring
+  // an exact whole-name match.
+  var FORMAT_MARKS = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+  function stampKey(value) {
+    return String(value == null ? '' : value).replace(FORMAT_MARKS, '')
+      .replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+  function hex(value, width) {
+    var s = value.toString(16);
+    while (s.length < width) s = '0' + s;
+    return s;
+  }
+  // Diagnostics show the raw observed value with invisible characters escaped,
+  // so a probe can see exactly why a stamp did not match.
+  function diagnosticLabel(value) {
+    var s = String(value == null ? '' : value)
+      .replace(/[\u0000-\u001F\u007F-\u009F]/g, function (c) { return '\\x' + hex(c.charCodeAt(0), 2); })
+      .replace(FORMAT_MARKS, function (c) { return '\\u' + hex(c.charCodeAt(0), 4); })
+      .replace(/[ \t]+/g, ' ').trim();
+    if (s.length > 48) s = s.slice(0, 48) + '…';
+    return s || '(empty)';
+  }
+  function stampDirection(row, expectedName) {
+    var sender = stampKey(row.senderLabel);
+    var expected = stampKey(expectedName);
+    if (!sender || !expected) return { known: false };
+    if (/(^|\s)(you|sen)(\s|$)/.test(sender)) return { known: false }; // self marker
+    if (sender === expected) return { known: true, incoming: true, source: 'stamp' };
+    return { known: true, incoming: false, source: 'stamp-other' };
+  }
+  function rowDirection(row, expectedName) {
+    var className = String(row.directionClass || '');
+    var isIn = /\bmessage-in\b/.test(className);
+    var isOut = /\bmessage-out\b/.test(className);
+    if (isIn && !isOut) return { known: true, incoming: true, source: 'class' };
+    if (isOut && !isIn) return { known: true, incoming: false, source: 'class' };
+    var stamped = stampDirection(row, expectedName);
+    if (stamped.known) return stamped;
+    // Fixture/adapter rows may declare direction explicitly without a stamp.
+    if (!row.senderLabel && !row.geometry) {
+      if (row.directionKnown === false) return { known: false };
+      return typeof row.incoming === 'boolean'
+        ? { known: true, incoming: row.incoming, source: 'adapter' }
+        : { known: false };
+    }
+    return { known: false };
+  }
+
+  function normalizeName(value) {
+    return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  }
+  var MARKER_ONLY = /^(?:Kişi bilgisi|Contact info|Contact information|Grup bilgisi|Group info|Group information)\b/i;
+  function isContactMarker(value) {
+    var normalized = normalizeName(value).toLowerCase();
+    return normalized === 'kişi bilgisi' || normalized === 'contact info' || normalized === 'contact information';
+  }
+  function isGroupMarker(value) {
+    var normalized = normalizeName(value).toLowerCase();
+    return normalized === 'grup bilgisi' || normalized === 'group info' || normalized === 'group information';
+  }
+  function anchoredName(source) {
+    if (String(source || '').indexOf('|') !== -1) return ''; // never parse a joined label
+    var match = /^(?:Kişi bilgisi|Contact info|Contact information)\s+(.+)$/i.exec(String(source || '').trim());
+    if (!match) return '';
+    var name = normalizeName(match[1]);
+    return MARKER_ONLY.test(name) ? '' : name; // concatenated markers are not a name
+  }
+  function contactInfoName(label) { return anchoredName(label); }
+  function identityKey(identity) {
+    return identity.jid ? ('jid:' + identity.jid) : ('name:' + identity.name);
+  }
+
+  function resolveIdentity() {
+    if (!api.dom.getMainRoot()) return failed('main-pane-missing');
+    var title = normalizeName(api.dom.getHeaderTitle());
+    if (!title) return failed('header-missing');
+    var rows = api.dom.getRenderedRows();
+    if (!rows.length) return failed('no-rendered-rows');
+
+    var seen = new Set();
+    for (var s = 0; s < rows.length; s++) {
+      if (!rows[s] || !rows[s].id || seen.has(rows[s].id)) return failed('ambiguous-anchor-ids');
+      if (rows[s].testIdMismatch) return failed('ambiguous-anchor-ids');
+      seen.add(rows[s].id);
+    }
+
+    var label = String(api.dom.getHeaderInfoLabel() || '').trim();
+    if (/^(?:Grup bilgisi|Group info|Group information)\b/i.test(label)) return failed('group-chat-rejected');
+    var labelName = normalizeName(api.dom.getHeaderContactName());
+    if (labelName && labelName !== title) return failed('contact-name-mismatch');
+    var selectedRowTitle = normalizeName(api.dom.getSelectedChatRowTitle());
+    if (labelName && selectedRowTitle !== title) {
+      var observed = api.dom.getSelectedChatRowTitles
+        ? api.dom.getSelectedChatRowTitles().join(',') : '';
+      return failed('selected-chat-row-mismatch: header="' + title + '" selected-row="' +
+        selectedRowTitle + '" titles="' + observed + '"');
+    }
+    var sidebarProblem = api.dom.getSidebarTitleProblem ? api.dom.getSidebarTitleProblem() : '';
+    if (sidebarProblem) return failed(sidebarProblem);
+
+    var digits = normalizePhoneHeader(title);
+    var jid = null;
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (row.jid) {
+        if (!canonicalDirectJid(row.jid)) {
+          return failed(/@g\.us/.test(row.jid) ? 'group-chat-rejected' : 'recipient-not-direct-numeric-jid');
+        }
+        if (jid === null) jid = row.jid;
+        else if (jid !== row.jid) return failed('conflicting-recipient-rows');
+      }
+    }
+
+    var nameMode = !!labelName;
+    var phoneMode = !!digits && !!jid && canonicalDirectJid(jid) === digits;
+    if (!nameMode && !phoneMode) return failed('header-not-phone-number');
+
+    for (var r = 0; r < rows.length; r++) {
+      var candidate = rows[r];
+      if (!nameMode && !candidate.jid) return failed('opaque-message-id-unverifiable');
+      if (!nameMode || candidate.jid) continue; // JID-verified rows need no direction evidence
+      if (!candidate.hasText) { // deleted/media/system row: no plain-text body
+        markUnverifiable(candidate);
+        continue;
+      }
+      var direction = rowDirection(candidate, labelName);
+      if (!direction.known) { // no stamp/class and no proven side: skip this row only
+        markUnverifiable(candidate);
+        continue;
+      }
+      candidate.incoming = direction.incoming;
+    }
+    var paneKey = api.dom.getPaneKey();
+    if (!paneKey) return failed('pane-identity-missing');
+    return {
+      ok: true,
+      jid: jid || '',
+      digits: digits || '',
+      name: labelName || title,
+      mode: nameMode ? 'name' : 'phone',
+      paneKey: paneKey
+    };
+  }
+
+  function tail(array, size) { return array.slice(-(size || ANCHOR_SIZE)); }
+
+  function findAnchor(ids, anchor) {
+    if (!anchor.length) return -1;
+    for (var i = 0; i + anchor.length <= ids.length; i++) {
+      var match = true;
+      for (var j = 0; j < anchor.length; j++) {
+        if (ids[i + j] !== anchor[j]) { match = false; break; }
+      }
+      if (match) return i;
+    }
+    return -1;
+  }
+
+  var ISO_ZONED = /^\d{4}-\d{2}-\d{2}T\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+  function makeLocal(hh, mm, mo, da, yyyy) {
+    if (mo < 1 || mo > 12 || da < 1 || da > 31 || hh > 23 || mm > 59) return null;
+    var d = new Date(yyyy, mo - 1, da, hh, mm, 0, 0);
+    if (d.getFullYear() !== yyyy || d.getMonth() !== mo - 1 || d.getDate() !== da ||
+        d.getHours() !== hh || d.getMinutes() !== mm) return null;
+    return d.getTime();
+  }
+  function isoFresh(ms) { return ms > state.baselineAt && ms <= Date.now() + 5000; }
+  function minuteFresh(ms) { return ms > state.baselineAt && ms <= Date.now(); }
+
+  function parseRowTimestamp(row) {
+    var iso = String(row.timeISO || '');
+    if (iso) {
+      if (!ISO_ZONED.test(iso)) return { ok: false };
+      var ms = Date.parse(iso);
+      if (!Number.isFinite(ms) || !isoFresh(ms)) return { ok: false };
+      return { ok: true, ms: ms };
+    }
+    var pre = String(row.prePlain || '');
+    // Supported exact grammars: "[HH:mm, M/D/YYYY]", "[HH:mm, D/M/YYYY]",
+    // "[HH:mm, DD.MM.YYYY]" (day-first, observed in the live Turkish UI),
+    // each with optional AM/PM. Nothing else is parsed.
+    var m = /^\[(\d{1,2}):(\d{2})(?:\s*(AM|PM))?,\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\]/.exec(pre);
+    var dayFirstDots = false;
+    if (!m) {
+      m = /^\[(\d{1,2}):(\d{2})(?:\s*(AM|PM))?,\s*(\d{1,2})\.(\d{1,2})\.(\d{4})\]/.exec(pre);
+      dayFirstDots = !!m;
+    }
+    if (!m) return { ok: false };
+    var hh = +m[1], mm = +m[2], a = +m[4], b = +m[5], yyyy = +m[6];
+    if (m[3]) {
+      if (hh < 1 || hh > 12) return { ok: false };
+      hh = hh % 12 + (m[3].toUpperCase() === 'PM' ? 12 : 0);
+    }
+    var first = dayFirstDots ? makeLocal(hh, mm, b, a, yyyy) : makeLocal(hh, mm, a, b, yyyy);
+    var second = dayFirstDots ? null : makeLocal(hh, mm, b, a, yyyy);
+    var candidates = [];
+    if (first !== null) candidates.push(first);
+    if (second !== null && second !== first) candidates.push(second);
+    if (!candidates.length) return { ok: false };
+    if (candidates.length === 1) return minuteFresh(candidates[0]) ? { ok: true, ms: candidates[0] } : { ok: false };
+    if (!candidates.every(minuteFresh)) return { ok: false }; // conflicting readings -> skip
+    return { ok: true, ms: Math.min(first, second) };
+  }
+
+  // -------------------------------------------------------------------------
+  // State transitions
+  // -------------------------------------------------------------------------
+
+  function render() {
+    var view = {
+      paused: state.paused,
+      dryRun: state.dryRun,
+      recipient: state.selectedDigits || '',
+      jid: state.selectedJid || '',
+      name: state.selectedName || '',
+      availability: state.availability || '',
+      pairingSet: !!readSecret(),
+      model: state.model || '',
+      effort: state.effort || '',
+      provider: state.provider || '',
+      modelUnavailable: !!state.modelsUnavailable,
+      blocked: state.lastBlocked || '',
+      queueSize: state.queue.length,
+      queueOverflow: state.queueOverflow,
+      preview: state.lastPreview ? {
+        recipient: state.lastPreview.recipient,
+        jid: state.lastPreview.jid,
+        message: state.lastPreview.message,
+        reply: state.lastPreview.reply
+      } : null,
+      error: state.lastError ? reasonText(state.lastError) : '',
+      cancelReason: state.lastCancelReason ? reasonText(state.lastCancelReason) : '',
+      pending: !!state.pending
+    };
+    var json = JSON.stringify(view);
+    if (json === lastViewJson) return; // prevents observer spin from our own UI
+    lastViewJson = json;
+    syncModeUI(view);
+    api.dom.renderStatus(view);
+  }
+
+  function trimProcessed() {
+    if (state.processed.size <= MAX_PROCESSED) return;
+    var all = Array.from(state.processed);
+    state.processed = new Set(all.slice(-Math.floor(MAX_PROCESSED / 2)));
+  }
+  function captureElements() {
+    state.capturedRoot = api.dom.getMainRoot();
+    state.capturedHeader = api.dom.getHeaderElement();
+    state.capturedComposer = api.dom.getComposer();
+    state.capturedHeaderAttrs = headerAttrs();
+  }
+  function resetTypingFromDom() {
+    state.composing = false;
+    state.userTyping = api.dom.getComposerText().trim().length > 0;
+  }
+  function rebaselineTime() { state.baselineAt = Date.now(); }
+  function markAndRebaseline(ids) {
+    state.baselineIds = ids.slice();
+    state.anchor = tail(ids);
+    for (var i = 0; i < ids.length; i++) state.processed.add(ids[i]);
+    trimProcessed();
+  }
+  function stopTimer() {
+    if (state.pending && state.pending.timer) {
+      try { clearTimeout(state.pending.timer); } catch (e) { /* noop */ }
+    }
+  }
+
+  function cancelPending(reason) {
+    state.epoch += 1;
+    var pending = state.pending;
+    state.pending = null;
+    stopTimer();
+    state.queue.length = 0;
+    state.queueOverflow = false;
+    if (pending && pending.request && typeof pending.request.abort === 'function') {
+      try { pending.request.abort(); } catch (e) { /* already finished */ }
+    }
+    state.lastCancelReason = reason || '';
+    render();
+  }
+
+  function inferenceBlockReason() {
+    if (state.paused) return 'paused';
+    if (!state.selectedKey) return 'no-contact-selected';
+    if (!state.availability.trim()) return 'availability-note-not-set';
+    if (!readSecret()) return 'pairing-secret-not-set';
+    if (state.composing || state.userTyping) return 'user-typing';
+    if (api.dom.getComposerText().trim()) return 'draft-in-composer';
+    return '';
+  }
+
+  function enable() {
+    cancelPending('re-enabled');
+    var id = resolveIdentity();
+    if (!id.ok) {
+      state.selectedJid = '';
+      state.selectedDigits = '';
+      state.selectedName = '';
+      state.selectedKey = '';
+      state.selectedPaneKey = '';
+      state.paused = true;
+      state.lastError = id.reason;
+      state.lastBlocked = '';
+      render();
+      return false;
+    }
+    var rows = api.dom.getRenderedRows();
+    state.selectedJid = id.jid;
+    state.selectedDigits = id.digits || id.name;
+    state.selectedName = id.name;
+    state.selectedKey = identityKey(id);
+    state.selectedPaneKey = id.paneKey;
+    state.baselineIds = rows.map(function (r) { return r.id; });
+    state.anchor = tail(state.baselineIds);
+    state.processed = new Set(state.baselineIds);
+    rebaselineTime();
+    state.dryRun = true; // changing the selection always returns to dry run
+    state.paused = false;
+    state.lastError = '';
+    state.lastCancelReason = '';
+    state.lastBlocked = '';
+    state.lastPreview = null;
+    resetTypingFromDom();
+    captureElements();
+    render(); // refresh the optional companion catalog (non-blocking)
+    fetchModels();
+    return true;
+  }
+
+  // One deliberate Live mode button: recipient/pane are re-verified exactly as
+  // before, but there is no arming step, native confirm or per-message gesture.
+  function goLive() {
+    if (!state.selectedKey) return false;
+    var id = resolveIdentity();
+    if (!id.ok || !sameRecipient(id) || id.paneKey !== state.selectedPaneKey) {
+      state.lastError = id.ok ? 'recipient-not-verified-for-live' : id.reason;
+      render();
+      return false;
+    }
+    cancelPending('mode-change');
+    state.paused = false;
+    state.dryRun = false;
+    state.lastError = '';
+    captureElements();
+    render();
+    return true;
+  }
+
+  function backToDryRun() {
+    state.dryRun = true;
+    cancelPending('back-to-dry-run');
+    return true;
+  }
+  function setDryMode() { return backToDryRun(); }
+
+  // Disable replaces pause: abort pending work and clear the selection.
+  function disable() {
+    cancelPending('disabled');
+    state.paused = true;
+    state.dryRun = true;
+    state.selectedJid = null;
+    state.selectedDigits = '';
+    state.selectedName = '';
+    state.selectedKey = '';
+    state.selectedRowKey = '';
+    state.selectedPaneKey = '';
+    state.baselineAt = 0;
+    state.baselineIds = [];
+    state.anchor = [];
+    state.processed = new Set();
+    state.lastError = '';
+    state.lastBlocked = '';
+    state.lastPreview = null;
+    render();
+    return true;
+  }
+
+  // F8 is a single-key Enable/Disable toggle. Re-enabling re-verifies the
+  // visible contact and rebaselines, so backlog is never answered.
+  function toggleEnabled() {
+    if (state.paused) return enable();
+    return disable();
+  }
+  var togglePause = toggleEnabled; // legacy alias for the one-key toggle
+
+  function setAvailability(text) {
+    var value = String(text == null ? '' : text).trim();
+    if (value.length < 1 || value.length > 500) {
+      state.lastError = 'availability-must-be-1-to-500-characters';
+      render();
+      return false;
+    }
+    gmSet(AVAILABILITY_KEY, value);
+    cancelPending('availability-changed');
+    state.availability = value;
+    state.lastError = '';
+    render();
+    return true;
+  }
+
+  function readSecret() { return String(gmGet(SECRET_KEY, '') || ''); }
+
+  function setSecret(text) {
+    gmSet(SECRET_KEY, String(text == null ? '' : text).trim());
+    cancelPending('pairing-secret-changed');
+  }
+
+  // -------------------------------------------------------------------------
+  // Optional model / effort selection (companion catalog, loopback only)
+  // -------------------------------------------------------------------------
+
+  function normalizeCatalog(raw) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.models)) return null;
+    var seen = Object.create(null);
+    var models = [];
+    for (var i = 0; i < raw.models.length; i++) {
+      var m = raw.models[i];
+      if (!m || typeof m.slug !== 'string' || !m.slug.trim() ||
+          typeof m.provider !== 'string' || !m.provider.trim() ||
+          typeof m.displayName !== 'string' || !m.displayName.trim() ||
+          !Array.isArray(m.efforts)) return null;
+      if (seen[m.slug]) return null; // duplicate slug fails closed
+      seen[m.slug] = true;
+      var efforts = [];
+      for (var j = 0; j < m.efforts.length; j++) {
+        var e = m.efforts[j];
+        if (typeof e !== 'string' || !e.trim()) return null;
+        if (efforts.indexOf(e) === -1) efforts.push(e);
+      }
+      models.push({
+        slug: m.slug, provider: m.provider, displayName: m.displayName,
+        efforts: efforts,
+        defaultEffort: typeof m.defaultEffort === 'string' ? m.defaultEffort : ''
+      });
+    }
+    return { providers: Array.isArray(raw.providers) ? raw.providers : [], models: models };
+  }
+
+  function modelsFailed() {
+    state.modelsUnavailable = true; // fail closed: optional keys are omitted
+    state.modelsError = MODELS_ERROR;
+    state.modelMeta = Object.create(null); // display only; stored selection is untouched
+    syncSubPanelControls();
+    render();
+  }
+
+  function applyCatalog(catalog) {
+    state.modelsUnavailable = false;
+    state.modelsError = '';
+    state.modelMeta = Object.create(null);
+    for (var i = 0; i < catalog.models.length; i++) {
+      var m = catalog.models[i];
+      state.modelMeta[m.slug] = m;
+    }
+    if (state.model && !state.modelMeta[state.model]) {
+      state.model = '';
+      state.effort = '';
+      state.provider = '';
+      gmSet(MODEL_KEY, '');
+      gmSet(EFFORT_KEY, '');
+      gmSet(PROVIDER_KEY, '');
+    }
+    syncSubPanelControls();
+  }
+
+  function fetchModels() {
+    var secret = readSecret();
+    if (!secret) return; // already covered by the pairing-secret gate
+    if (state.modelsRequest && typeof state.modelsRequest.abort === 'function') {
+      try { state.modelsRequest.abort(); } catch (e) { /* already finished */ }
+    }
+    var settled = false;
+    function fail() {
+      if (settled) return;
+      settled = true;
+      state.modelsRequest = null;
+      modelsFailed();
+    }
+    var request = null;
+    try {
+      request = GM_xmlhttpRequest({
+        method: 'GET',
+        url: MODELS_URL,
+        headers: { Authorization: 'Bearer ' + secret },
+        anonymous: true,
+        redirect: 'error',
+        timeout: TIMEOUT_MS,
+        onload: function (response) {
+          if (!response || response.status !== 200) { fail(); return; }
+          var catalog = null;
+          try { catalog = normalizeCatalog(JSON.parse(response.responseText)); } catch (e) { catalog = null; }
+          if (!catalog) { fail(); return; }
+          settled = true;
+          state.modelsRequest = null;
+          applyCatalog(catalog);
+        },
+        onerror: fail,
+        ontimeout: fail,
+        onabort: function () {}
+      });
+    } catch (e) { fail(); return; }
+    state.modelsRequest = request;
+  }
+
+  // Only non-default selections are sent, and never when the catalog failed.
+  function buildReplyPayload(message) {
+    var payload = { message: message, availability: state.availability };
+    if (!state.modelsUnavailable) {
+      if (state.model) {
+        payload.model = state.model;
+        if (state.provider) payload.provider = state.provider;
+      }
+      if (state.effort) payload.effort = state.effort;
+    }
+    return payload;
+  }
+
+  function openField(wrap, input) {
+    if (wrap && input && wrap.style) {
+      wrap.style.display = '';
+      if (input.focus) input.focus();
+      render();
+      return true;
+    }
+    return false;
+  }
+  function promptForSecret() {
+    if (!openField(els.secretWrap, els.secretInput)) {
+      state.lastError = 'panel-controls-unavailable';
+      render();
+    }
+  }
+
+  function notifyComposerActivity(value) {
+    if (state.programmaticInsert) return;
+    state.userTyping = (typeof value === 'string') ? value.trim().length > 0 : !!value;
+    if (state.userTyping && state.pending) cancelPending('user-typing');
+    else render();
+  }
+  function notifyComposition(phase) {
+    if (state.programmaticInsert) return;
+    if (phase === 'start') {
+      state.composing = true;
+      state.userTyping = true;
+      cancelPending('composition-start');
+    } else {
+      state.composing = false;
+      state.userTyping = api.dom.getComposerText().trim().length > 0;
+      render();
+    }
+  }
+  function notifyBeforeInput() {
+    if (state.programmaticInsert) return;
+    state.userTyping = true;
+    cancelPending('beforeinput');
+  }
+  function notifyNavigationIntent(reason) {
+    resetTypingFromDom();
+    cancelPending(reason || 'navigation-intent');
+  }
+  function detectTransition() {
+    if (!state.selectedKey) return;
+    var sidebarProblem = api.dom.getSidebarTitleProblem ? api.dom.getSidebarTitleProblem() : '';
+    // Node identity is still checked for root/header/composer. The sidebar is
+    // bound by unique exact title, never by list position: a new message that
+    // reorders rows must not look like a chat switch and pause auto-reply.
+    if (!api.dom.isSameNode(api.dom.getMainRoot(), state.capturedRoot) ||
+        !api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader) ||
+        headerAttrs() !== state.capturedHeaderAttrs ||
+        !api.dom.isSameNode(api.dom.getComposer(), state.capturedComposer) ||
+        !!sidebarProblem) {
+      state.paused = true;
+      state.lastError = sidebarProblem || 'navigation-transition';
+      notifyNavigationIntent('navigation-transition');
+    }
+  }
+
+  function sameRecipient(identity) {
+    return !!state.selectedKey && identityKey(identity) === state.selectedKey;
+  }
+
+  function verifyContext() {
+    if (state.paused) return failed('paused');
+    if (!state.selectedKey) return failed('no-contact-selected');
+    var id = resolveIdentity();
+    if (!id.ok) return id;
+    if (!sameRecipient(id) || id.paneKey !== state.selectedPaneKey) return failed('recipient-or-pane-changed');
+    if (!api.dom.isSameNode(api.dom.getMainRoot(), state.capturedRoot)) return failed('root-changed');
+    if (!api.dom.isSameNode(api.dom.getHeaderElement(), state.capturedHeader)) return failed('header-changed');
+    if (!api.dom.isSameNode(api.dom.getComposer(), state.capturedComposer)) return failed('composer-element-changed');
+    var sidebarProblem = api.dom.getSidebarTitleProblem ? api.dom.getSidebarTitleProblem() : '';
+    if (sidebarProblem) return failed(sidebarProblem);
+    return { ok: true, identity: id };
+  }
+
+  function AbortSend(reason) { this.reason = reason; }
+
+  function verifySendStart() {
+    var ctx = verifyContext();
+    if (!ctx.ok) return ctx;
+    var editable = api.dom.getFooterComposer();
+    if (!editable) return failed('composer-not-verified');
+    if (!api.dom.isComposerOwnedByPane()) return failed('composer-not-owned');
+    if (api.dom.getComposerText().trim() !== '') return failed('draft-in-composer');
+    if (api.dom.getFooterSendControl()) return failed('draft-or-attachment-present');
+    if (state.composing || state.userTyping) return failed('user-typing');
+    return { ok: true, editable: editable };
+  }
+
+  function verifySendMid(editable, expectedText, button) {
+    var ctx = verifyContext();
+    if (!ctx.ok) return ctx;
+    var current = api.dom.getFooterComposer();
+    if (!current || !api.dom.isSameNode(current, editable)) return failed('composer-changed');
+    var text = api.dom.getElementText(current);
+    if (expectedText === null) {
+      if (text.trim() !== '') return failed('composer-not-empty');
+    } else if (text !== expectedText) {
+      return failed('draft-text-changed');
+    }
+    if (state.composing || state.userTyping) return failed('user-typing');
+    if (button) {
+      var currentButton = api.dom.getFooterSendControl();
+      if (!currentButton || !api.dom.isSameNode(currentButton, button)) return failed('send-control-changed');
+    }
+    return { ok: true };
+  }
+
+  function finishPending(reason) {
+    state.pending = null;
+    stopTimer();
+    if (reason) state.lastCancelReason = reason;
+    render();
+    pumpQueue();
+  }
+
+  function onCompanionError(token, reason) {
+    if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+    state.lastError = reason;
+    finishPending(reason);
+  }
+
+  function clearOwnDraft(editable, reply) {
+    if (!editable) return true;
+    var wasProgrammatic = state.programmaticInsert;
+    state.programmaticInsert = true;
+    try {
+      if (!api.dom.isSameNode(api.dom.getFooterComposer(), editable)) return false;
+      var text = api.dom.getElementText(editable);
+      if (text !== reply) return false; // only clear an exact, confirmed own draft
+      var cleared = false;
+      for (var attempt = 0; attempt < 3 && !cleared; attempt++) {
+        try {
+          if (typeof document.createRange === 'function' && document.activeElement &&
+              api.dom.isSameNode(document.activeElement, editable)) {
+            var range = document.createRange();
+            if (range.selectNodeContents) range.selectNodeContents(editable);
+            var selection = (window.getSelection && window.getSelection()) || null;
+            if (selection && selection.removeAllRanges) {
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+          }
+        } catch (e) { /* selection is best effort */ }
+        var event = makeBeforeInput('deleteContentBackward', null);
+        if (event && typeof editable.dispatchEvent === 'function') editable.dispatchEvent(event);
+        else api.dom.setElementText(editable, '');
+        cleared = api.dom.getElementText(editable) === '';
+      }
+      if (!cleared) state.lastError = 'draft-clearing-failed — manually discard';
+      return cleared;
+    } finally {
+      state.programmaticInsert = wasProgrammatic;
+    }
+  }
+
+  function waitForDraftText(token, editable, reply) {
+    var deadline = Date.now() + 2000;
+    var unwatch = null;
+    function cleanup() {
+      if (unwatch) { unwatch(); unwatch = null; }
+      if (state.pending && state.pending.draftTimer) {
+        try { clearTimeout(state.pending.draftTimer); } catch (e) { /* noop */ }
+        state.pending.draftTimer = null;
+      }
+    }
+    function attempt() {
+      if (token !== state.epoch || !state.pending || state.pending.token !== token) { cleanup(); return; }
+      var context = verifyContext();
+      if (!context.ok || !api.dom.isSameNode(api.dom.getFooterComposer(), editable) ||
+          state.composing || state.userTyping) {
+        clearOwnDraft(editable, reply);
+        cleanup();
+        cancelPending(context.ok ? 'user-typing' : context.reason);
+        return;
+      }
+      var text = api.dom.getElementText(editable);
+      if (text === reply) { cleanup(); waitForSendControl(token, editable, reply); return; }
+      if (text && text !== reply) { // doubled or different value -> never send
+        cleanup();
+        cancelPending('draft-text-changed');
+        return;
+      }
+      if (Date.now() >= (state.sendWaitDeadline || deadline)) {
+        cleanup();
+        cancelPending('draft-insertion-failed');
+        return;
+      }
+      if (!unwatch && typeof api.dom.watchFooter === 'function') unwatch = api.dom.watchFooter(attempt);
+      if (state.pending && !state.pending.draftTimer) {
+        state.pending.draftTimer = setTimeout(function () {
+          if (state.pending && state.pending.token === token) {
+            state.pending.draftTimer = null;
+            attempt();
+          }
+        }, 60);
+      }
+    }
+    attempt();
+  }
+
+  function waitForSendControl(token, editable, reply) {
+    var deadline = Date.now() + 2000;
+    var unwatch = null;
+    state.sendWaitDeadline = deadline;
+
+    function cleanup() {
+      if (unwatch) { unwatch(); unwatch = null; }
+      if (state.pending && state.pending.sendTimer) {
+        try { clearTimeout(state.pending.sendTimer); } catch (e) { /* noop */ }
+        state.pending.sendTimer = null;
+      }
+      state.sendWaitDeadline = 0;
+    }
+    function attempt() {
+      if (token !== state.epoch || !state.pending || state.pending.token !== token) { cleanup(); return; }
+      var check = verifySendMid(editable, reply, null);
+      if (!check.ok) { clearOwnDraft(editable, reply); cleanup(); cancelPending(check.reason); return; }
+      var button = api.dom.getFooterSendControl();
+      if (button) {
+        var beforeClick = verifySendMid(editable, reply, button);
+        if (!beforeClick.ok) { clearOwnDraft(editable, reply); cleanup(); cancelPending(beforeClick.reason); return; }
+        cleanup();
+        api.dom.clickElement(button); // captured reference, never requery
+        state.pending = null;
+        render();
+        pumpQueue();
+        return;
+      }
+      if (Date.now() >= (state.sendWaitDeadline || deadline)) {
+        clearOwnDraft(editable, reply);
+        cleanup();
+        cancelPending('send-control-not-available');
+        return;
+      }
+      if (!unwatch && typeof api.dom.watchFooter === 'function') unwatch = api.dom.watchFooter(attempt);
+      if (state.pending && !state.pending.sendTimer) {
+        state.pending.sendTimer = setTimeout(function () {
+          if (state.pending && state.pending.token === token) {
+            state.pending.sendTimer = null;
+            attempt();
+          }
+        }, 100);
+      }
+    }
+    attempt();
+  }
+
+  function onCompanionResult(token, message, response) {
+    if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+    stopTimer();
+
+    var context = verifyContext();
+    if (!context.ok) { cancelPending(context.reason); return; }
+
+    var status = (response && typeof response.status === 'number') ? response.status : 200;
+    if (status === 401 || status === 403) {
+      state.lastError = 'companion-unauthorized';
+      finishPending('companion-unauthorized');
+      return;
+    }
+    if (status >= 500) {
+      state.lastError = 'companion-unavailable';
+      finishPending('companion-unavailable');
+      return;
+    }
+    if (status < 200 || status >= 300) {
+      state.lastError = 'companion-error';
+      finishPending('companion-error');
+      return;
+    }
+
+    var reply = '';
+    try {
+      var parsed = JSON.parse(String((response && response.responseText) || ''));
+      if (parsed && typeof parsed.reply === 'string') reply = parsed.reply.trim();
+    } catch (e) { reply = ''; }
+    if (!reply || reply.length > 1000) {
+      state.lastError = 'companion-invalid-reply';
+      finishPending('companion-invalid-reply');
+      return;
+    }
+
+    state.lastPreview = { recipient: state.selectedDigits, jid: state.selectedJid, message: message, reply: reply };
+    if (state.dryRun) { finishPending(''); return; }
+
+    var editable = null;
+    var inserted = false;
+    state.programmaticInsert = true;
+    try {
+      var start = verifySendStart();
+      if (!start.ok) throw new AbortSend(start.reason);
+      editable = start.editable;
+      api.dom.focusElement(editable);
+      var afterFocus = verifySendMid(editable, null, null);
+      if (!afterFocus.ok) throw new AbortSend(afterFocus.reason);
+
+      if (api.dom.setElementText(editable, reply) === false) throw new AbortSend('draft-insertion-failed');
+      inserted = true;
+
+      waitForDraftText(token, editable, reply); // Lexical commits asynchronously
+      inserted = false; // ownership of the draft now belongs to the wait path
+    } catch (error) {
+      if (inserted) clearOwnDraft(editable, reply);
+      cancelPending(error && error.reason ? error.reason : 'send-aborted');
+    } finally {
+      state.programmaticInsert = false;
+    }
+  }
+
+  function pumpQueue() {
+    if (state.pending || state.paused || !state.queue.length) return;
+    if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
+    startGeneration(state.queue.shift());
+  }
+
+  function enqueue(message) {
+    if (state.queue.length >= MAX_QUEUE) {
+      state.queueOverflow = true;
+      state.lastError = 'reply-queue-full';
+      render();
+      return;
+    }
+    state.queue.push(message);
+    pumpQueue();
+  }
+
+  function startGeneration(message) {
+    var token = ++state.epoch;
+    var payload = buildReplyPayload(message);
+    var request;
+    try {
+      request = GM_xmlhttpRequest({
+        method: 'POST',
+        url: COMPANION_URL,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + readSecret()
+        },
+        data: JSON.stringify(payload),
+        anonymous: true,
+        redirect: 'error',
+        timeout: TIMEOUT_MS,
+        onload: function (response) { onCompanionResult(token, message, response); },
+        onerror: function () { onCompanionError(token, 'companion-error'); },
+        ontimeout: function () { onCompanionError(token, 'companion-timeout'); },
+        onabort: function () {}
+      });
+    } catch (e) {
+      state.lastError = 'companion-unavailable';
+      render();
+      return;
+    }
+    state.pending = { token: token, request: request, message: message, timer: null };
+    // JS backstop: Chrome may ignore the GM timeout option with redirect:'error'.
+    state.pending.timer = setTimeout(function () {
+      if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+      try { if (request && request.abort) request.abort(); } catch (e) { /* noop */ }
+      state.lastError = 'companion-timeout';
+      finishPending('companion-timeout');
+    }, TIMEOUT_MS);
+    render();
+  }
+
+  function eligibleFresh(row) {
+    if (!row || !row.id || !row.text || !row.text.trim()) return false;
+    var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+    if (!direction.known || !direction.incoming) return false;
+    return parseRowTimestamp(row).ok;
+  }
+
+  // Why an incoming-looking new row did not qualify. Outgoing rows are normal
+  // and produce no diagnostic; only skipped inbound evidence is reported along
+  // with the exact values the script observed.
+  function freshSkipReason(row) {
+    if (!row || !row.id) return null;
+    if (!row.text || !row.text.trim()) return { reason: 'fresh-row-no-text', row: row };
+    var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+    if (!direction.known) return { reason: 'fresh-row-direction-unknown', row: row };
+    if (!direction.incoming) return null;
+    if (!parseRowTimestamp(row).ok) return { reason: 'fresh-row-not-fresh', row: row };
+    return null;
+  }
+
+  function skipDiagnostic(skip) {
+    var row = skip.row;
+    return reasonText(skip.reason) +
+      ' Observed: sender="' + diagnosticLabel(row.senderLabel) +
+      '" expected="' + diagnosticLabel(state.selectedName || state.selectedDigits) +
+      '" text=' + (row.hasText ? 'yes' : 'no') +
+      ' geom=' + (row.geometry || 'none') +
+      ' cls=' + diagnosticLabel(row.directionClass);
+  }
+
+  function processCandidate(row) {
+    if (!row || !row.id || state.processed.has(row.id)) return null; // redraw dedupe
+    var skip = freshSkipReason(row);
+    if (skip) return skip; // no lasting suppression: re-evaluated next scan
+    var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+    if (!direction.known || !direction.incoming) return null; // normal outgoing: silent skip
+    if (row.jid) {
+      if (state.selectedJid && row.jid !== state.selectedJid) return null;
+    } else if (!state.selectedName) {
+      return null; // opaque IDs only for the explicitly selected named contact
+    }
+    state.processed.add(row.id); // only once the row is fully eligible
+    trimProcessed();
+    enqueue(row.text.trim());
+    return null;
+  }
+
+  function scan() {
+    var rows = api.dom.getRenderedRows();
+    var ids = rows.map(function (r) { return r.id; });
+    var identity = resolveIdentity();
+
+    if (state.selectedKey) {
+      if (!identity.ok || !sameRecipient(identity) || identity.paneKey !== state.selectedPaneKey) {
+        state.paused = true;
+        state.lastError = identity.ok ? 'recipient-changed-paused' : identity.reason;
+        state.lastBlocked = '';
+        cancelPending('identity-failure');
+        markAndRebaseline(ids);
+        render();
+        return;
+      }
+    } else {
+      markAndRebaseline(ids);
+      return;
+    }
+
+    var blocked = inferenceBlockReason();
+    if (blocked) {
+      state.lastBlocked = reasonText(blocked);
+      markAndRebaseline(ids); // stale history is skipped, never answered later
+      render();
+      return;
+    }
+    state.lastBlocked = '';
+
+    var index = findAnchor(ids, state.anchor);
+    if (index < 0) {
+      // Virtualization can drop the oldest rendered rows. If a suffix of the
+      // previous anchor is still the prefix of the stream, treat the rows
+      // after it as new; otherwise fail closed on a genuine gap.
+      var overlap = 0;
+      var limit = Math.min(state.anchor.length, ids.length - 1);
+      for (var size = limit; size > 0; size--) {
+        var matches = true;
+        for (var o = 0; o < size; o++) {
+          if (state.anchor[state.anchor.length - size + o] !== ids[o]) { matches = false; break; }
+        }
+        if (matches) { overlap = size; break; }
+      }
+      if (overlap > 0) {
+        state.baselineIds = ids.slice();
+        state.anchor = tail(ids);
+        for (var q = 0; q < overlap; q++) state.processed.add(ids[q]);
+        var virtualNew = rows.slice(overlap);
+        var virtualSkip = null;
+        for (var v = 0; v < virtualNew.length; v++) {
+          virtualSkip = processCandidate(virtualNew[v]) || virtualSkip;
+        }
+        if (!state.lastBlocked && virtualSkip) state.lastBlocked = skipDiagnostic(virtualSkip);
+        if (!state.pending && state.queue.length) pumpQueue();
+        render();
+        return;
+      }
+      // No anchor overlap: still process only rows with positive post-enable
+      // evidence and an exact incoming stamp. Everything else is rebaselined
+      // as history and never caught up.
+      var freshCandidates = [];
+      for (var f = 0; f < rows.length; f++) {
+        if (eligibleFresh(rows[f]) && !state.gapSeen.has(rows[f].id)) freshCandidates.push(rows[f]);
+      }
+      markAndRebaseline(ids);
+      for (var c = 0; c < freshCandidates.length; c++) {
+        state.gapSeen.add(freshCandidates[c].id);
+        enqueue(freshCandidates[c].text.trim());
+      }
+      if (!state.pending && state.queue.length) pumpQueue();
+      render();
+      return;
+    }
+    var newRows = rows.slice(index + state.anchor.length);
+    state.baselineIds = ids.slice();
+    state.anchor = tail(ids);
+    var newSkip = null;
+    for (var i = 0; i < newRows.length; i++) {
+      newSkip = processCandidate(newRows[i]) || newSkip; // first diagnostic wins, no pause
+    }
+    if (!state.lastBlocked && newSkip) state.lastBlocked = skipDiagnostic(newSkip);
+    if (!state.pending && state.queue.length) pumpQueue(); // unblocked on a later scan (e.g. composer cleared)
+    render();
+  }
+
+  // -------------------------------------------------------------------------
+  // Keyboard controls + trusted-event guards
+  // -------------------------------------------------------------------------
+
+  function isTrusted(event) { return !!event && event.isTrusted === true; }
+  function inPanel(node) {
+    return !!(els.panel && node && els.panel.contains && els.panel.contains(node));
+  }
+  function isEditableTarget(event) {
+    var target = event && event.target;
+    return !!(target && target.matches && target.matches('[contenteditable="true"]'));
+  }
+  function isChatListTarget(target) {
+    return !!(target && target.closest && target.closest(
+      '[data-testid="chat-list"], #pane-side, [data-testid*="chat-list-item"]'
+    ));
+  }
+  var NAV_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', 'Enter'];
+
+  function isPanelFormTarget(target) {
+    return !!(target && (
+      (els.secretInput && target === els.secretInput) ||
+      (els.modelSelect && target === els.modelSelect) ||
+      (els.effortSelect && target === els.effortSelect)
+    ));
+  }
+  function onKey(event) {
+    if (!isTrusted(event) || event.repeat) return; // trusted only, no key repeat
+    var target = event && event.target;
+    if (isPanelFormTarget(target)) return; // typing a secret or using a select
+    if (event.key === 'F8') {
+      event.preventDefault();
+      toggleEnabled();
+    } else if (event.key === 'F9') {
+      event.preventDefault();
+      if (els.enableButton && els.enableButton.focus) els.enableButton.focus();
+    } else if ((event.key === 'e' || event.key === 'E') && inPanel(event.target)) {
+      event.preventDefault();
+      enable();
+    } else if ((event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') &&
+               els.disclosureButton && target === els.disclosureButton) {
+      event.preventDefault(); // stops the native click, so the panel toggles once
+      toggleSubPanel();
+    } else if (event.key === 'Escape' && inPanel(event.target)) {
+      if (els.subPanel && els.subPanel.contains && els.subPanel.contains(event.target)) closeSubPanel();
+      if (event.target.blur) event.target.blur();
+    } else if (NAV_KEYS.indexOf(event.key) !== -1 && !inPanel(event.target) && !isEditableTarget(event)) {
+      notifyNavigationIntent('keyboard-navigation');
+    }
+  }
+
+  var ACTIONS = {
+    enable: enable,
+    disable: disable,
+    dry: setDryMode,
+    live: goLive,
+    secret: promptForSecret,
+    models: toggleSubPanel,
+    closeModels: closeSubPanel
+  };
+  function onButtonClick(event, action) {
+    if (!isTrusted(event)) return; // reject synthetic clicks
+    if (ACTIONS[action]) ACTIONS[action]();
+  }
+  function setClass(el, value) {
+    if (el && el.setAttribute) el.setAttribute('class', value);
+  }
+  function addTrustedButton(parent, label, handler, className, title) {
+    var button = document.createElement('button');
+    button.setAttribute('data-waar-ui', '');
+    if (className) setClass(button, className);
+    if (title) button.setAttribute('title', title);
+    button.type = 'button';
+    button.tabIndex = 0; // native Tab navigation is preserved
+    button.textContent = label;
+    button.addEventListener('click', function (event) {
+      if (!isTrusted(event)) return;
+      handler();
+    });
+    parent.appendChild(button);
+    return button;
+  }
+  function addButton(parent, label, action, className, title) {
+    return addTrustedButton(parent, label, function () {
+      if (ACTIONS[action]) ACTIONS[action]();
+    }, className, title);
+  }
+  function addField(parent, labelText, inputType, saveLabel, saveHandler) {
+    var wrap = document.createElement('div');
+    wrap.setAttribute('data-waar-ui', '');
+    setClass(wrap, 'waar-secret');
+    var label = document.createElement('label');
+    label.setAttribute('data-waar-ui', '');
+    setClass(label, 'waar-label');
+    label.textContent = labelText;
+    var input = document.createElement('input');
+    input.setAttribute('data-waar-ui', '');
+    setClass(input, 'waar-input');
+    input.type = inputType;
+    input.tabIndex = 0;
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('spellcheck', 'false');
+    label.appendChild(input);
+    wrap.appendChild(label);
+    addTrustedButton(wrap, saveLabel, function () { saveHandler(input.value); }, 'waar-pill');
+    parent.appendChild(wrap);
+    return { wrap: wrap, input: input };
+  }
+
+  // Active mode is mirrored on the segmented buttons and the compact chip.
+  function syncModeUI(view) {
+    if (!els.panel) return;
+    var active = !view.paused;
+    setClass(els.dryButton, 'waar-mode waar-dry' + (active && view.dryRun ? ' waar-active' : ''));
+    setClass(els.liveButton, 'waar-mode waar-live' + (active && !view.dryRun ? ' waar-active' : ''));
+    if (els.modeChip) {
+      setClass(els.modeChip, 'waar-chip ' + (view.paused ? 'waar-chip-off' :
+        view.dryRun ? 'waar-chip-dry' : 'waar-chip-live'));
+      els.modeChip.textContent = 'Mode: ' + (view.paused ? 'OFF' : view.dryRun ? 'DRY' : 'LIVE');
+    }
+    if (els.recipientChip) {
+      els.recipientChip.textContent = 'To: ' + (view.recipient ? (view.name || '+' + view.recipient) : 'none');
+    }
+    if (els.pairingChip) {
+      setClass(els.pairingChip, 'waar-chip ' + (view.pairingSet ? 'waar-chip-live' : 'waar-chip-off'));
+      els.pairingChip.textContent = view.pairingSet ? 'Paired' : 'No secret';
+    }
+    if (els.modelChip) {
+      setClass(els.modelChip, 'waar-chip ' + (view.model ? 'waar-chip-dry' : 'waar-chip-off'));
+      els.modelChip.textContent = 'Model: ' + (view.model || (view.modelUnavailable ? 'default (list offline)' : 'default'));
+    }
+    if (els.previewWrap) {
+      // In LIVE the box is hidden: a dry-run preview there would be confusing.
+      var showPreview = !!view.preview && view.dryRun;
+      els.previewWrap.style.display = showPreview ? 'block' : 'none';
+      if (els.previewBox) els.previewBox.textContent = showPreview ? String(view.preview.reply || '') : '';
+      if (els.previewLabel) els.previewLabel.textContent = 'Dry-run message';
+    }
+  }
+
+  function replaceOptions(select, options) {
+    if (!select) return;
+    while (select.children && select.children.length) select.removeChild(select.children[0]);
+    for (var i = 0; i < options.length; i++) {
+      var option = document.createElement('option');
+      option.setAttribute('data-waar-ui', '');
+      option.value = options[i].value;
+      option.textContent = options[i].label;
+      select.appendChild(option);
+    }
+  }
+  function populateModelSelect() {
+    if (!els.modelSelect) return;
+    var options = [{ value: '', label: 'Default' }];
+    for (var slug in state.modelMeta) {
+      if (!Object.prototype.hasOwnProperty.call(state.modelMeta, slug)) continue;
+      var m = state.modelMeta[slug];
+      options.push({ value: m.slug, label: m.displayName + ' — ' + m.slug });
+    }
+    replaceOptions(els.modelSelect, options);
+    els.modelSelect.value = state.model || '';
+    populateEffortSelect();
+  }
+  function populateEffortSelect() {
+    if (!els.effortSelect) return;
+    var meta = state.model ? state.modelMeta[state.model] : null;
+    var options = [{ value: '', label: 'Default' }];
+    if (meta) {
+      for (var i = 0; i < meta.efforts.length; i++) {
+        options.push({ value: meta.efforts[i], label: meta.efforts[i] });
+      }
+    }
+    replaceOptions(els.effortSelect, options);
+    els.effortSelect.disabled = !meta || !meta.efforts.length;
+    els.effortSelect.value = (!els.effortSelect.disabled && state.effort) ? state.effort : '';
+  }
+  function onModelChange() {
+    var slug = els.modelSelect ? String(els.modelSelect.value || '') : '';
+    var meta = slug ? state.modelMeta[slug] : null;
+    state.model = meta ? slug : '';
+    state.provider = meta ? meta.provider : '';
+    state.effort = '';
+    gmSet(MODEL_KEY, state.model);
+    gmSet(PROVIDER_KEY, state.provider);
+    gmSet(EFFORT_KEY, '');
+    cancelPending('model-changed');
+    populateEffortSelect();
+    render();
+  }
+  function onEffortChange() {
+    var value = els.effortSelect ? String(els.effortSelect.value || '') : '';
+    var meta = state.model ? state.modelMeta[state.model] : null;
+    if (value && (!meta || meta.efforts.indexOf(value) === -1)) value = ''; // fail closed
+    state.effort = value;
+    gmSet(EFFORT_KEY, value);
+    cancelPending('effort-changed');
+    render();
+  }
+  function syncSubPanelControls() {
+    if (!els.modelSelect || !els.effortSelect) return;
+    if (state.modelsUnavailable || !readSecret()) {
+      replaceOptions(els.modelSelect, [{ value: '', label: 'Default' }]);
+      els.modelSelect.disabled = true;
+      els.modelSelect.value = '';
+      replaceOptions(els.effortSelect, [{ value: '', label: 'Default' }]);
+      els.effortSelect.disabled = true;
+      els.effortSelect.value = '';
+      return;
+    }
+    els.modelSelect.disabled = false;
+    populateModelSelect();
+  }
+  function openSubPanel() {
+    if (!els.subPanel) return;
+    // Inline display wins over the stylesheet rule, so the disclosure works
+    // in every state (OFF / DRY / LIVE) and even before pairing.
+    els.subPanel.style.display = 'flex';
+    state.subPanelOpen = true;
+    if (readSecret()) fetchModels();
+    else modelsFailed(); // still open, with empty/disabled selects and a clear status
+    syncSubPanelControls();
+    if (els.modelSelect && !els.modelSelect.disabled && els.modelSelect.focus) els.modelSelect.focus();
+    else if (els.closeButton && els.closeButton.focus) els.closeButton.focus();
+    render();
+  }
+  function closeSubPanel() {
+    if (!els.subPanel) return;
+    els.subPanel.style.display = 'none';
+    state.subPanelOpen = false;
+    render();
+  }
+  function toggleSubPanel() {
+    if (state.subPanelOpen) closeSubPanel();
+    else openSubPanel();
+  }
+
+  function installUI() {
+    if (typeof document === 'undefined' || !document.body || !document.createElement) return;
+    var style = document.createElement('style');
+    style.id = 'waar-panel-style';
+    style.setAttribute('data-waar-ui', '');
+    style.textContent = [
+      '[data-waar-ui] { color:#f6faff; box-sizing:border-box; }',
+      '[data-waar-ui] button { font:inherit; cursor:pointer; }',
+      '[data-waar-ui] button:focus { color:#ffffff; outline:2px solid #9ad1ff; outline-offset:2px; }',
+      '[data-waar-ui] input:focus { outline:none; }',
+      '.waar-panel {',
+      '  position:fixed; top:16px; right:16px; z-index:2147483647;',
+      '  width:320px; max-width:calc(100vw - 32px); display:flex; flex-direction:column; gap:10px;',
+      '  padding:14px; border-radius:16px; border:1px solid transparent;',
+      '  background:linear-gradient(155deg, rgba(18,26,40,.94), rgba(9,13,21,.88)) padding-box,',
+      '    linear-gradient(135deg, #5aa9ff, #a06bff 52%, #2fd39b) border-box;',
+      '  backdrop-filter:blur(14px) saturate(140%); -webkit-backdrop-filter:blur(14px) saturate(140%);',
+      '  box-shadow:0 20px 55px rgba(0,0,0,.55), 0 4px 12px rgba(0,0,0,.35),',
+      '    inset 0 1px 0 rgba(255,255,255,.09);',
+      '  font:12px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;',
+      '  transition:box-shadow .18s ease;',
+      '}',
+      '.waar-header { order:-1; display:flex; align-items:center; justify-content:space-between; gap:8px; }',
+      '.waar-title { font-size:10px; font-weight:700; letter-spacing:.18em;',
+      '  text-transform:uppercase; color:#a9c2e0; }',
+      '.waar-version { font-size:10px; letter-spacing:.08em; color:#7f97b5; }',
+      '.waar-status { font-size:11px; line-height:1.5; color:#e3edf9; white-space:pre-line;',
+      '  max-height:132px; overflow:auto; padding:8px 10px; border-radius:10px;',
+      '  background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.08); }',
+      '.waar-chips { display:flex; flex-wrap:wrap; gap:6px; }',
+      '.waar-chip { display:inline-block; padding:3px 9px; border-radius:999px; font-size:10px;',
+      '  font-weight:700; letter-spacing:.04em; color:#dbe8f8; background:rgba(255,255,255,.07);',
+      '  border:1px solid rgba(255,255,255,.14); }',
+      '.waar-chip-live { color:#9df3c6; background:rgba(47,211,155,.16);',
+      '  border-color:rgba(47,211,155,.5); }',
+      '.waar-chip-dry { color:#d4e2f3; background:rgba(160,185,220,.14);',
+      '  border-color:rgba(160,185,220,.35); }',
+      '.waar-chip-off { color:#94a7bf; background:rgba(255,255,255,.05); }',
+      '.waar-segment { display:flex; gap:4px; padding:3px; border-radius:12px;',
+      '  background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }',
+      '.waar-mode { flex:1; border:1px solid transparent !important; border-radius:9px;',
+      '  padding:7px 6px; background:transparent !important; color:#a9bcd3 !important;',
+      '  font-size:11px; font-weight:700; letter-spacing:.03em;',
+      '  transition:background .16s ease, color .16s ease, box-shadow .16s ease; }',
+      '.waar-mode:hover { color:#ffffff !important; }',
+      '.waar-mode.waar-active.waar-dry { color:#ffffff !important;',
+      '  background:rgba(255,255,255,.15) !important; box-shadow:inset 0 1px 0 rgba(255,255,255,.12); }',
+      '.waar-mode.waar-active.waar-live { color:#ffffff !important;',
+      '  background:linear-gradient(135deg, #1f9d63, #31c98c) !important;',
+      '  box-shadow:0 5px 16px rgba(31,157,99,.42); }',
+      '.waar-actions { display:flex; gap:8px; }',
+      '.waar-actions .waar-pill { flex:1; }',
+      '.waar-pill { border:1px solid rgba(255,255,255,.16) !important; border-radius:999px;',
+      '  padding:7px 13px; background:rgba(255,255,255,.07) !important; color:#eaf3ff !important;',
+      '  font-size:11px; font-weight:700; transition:filter .16s ease, transform .16s ease; }',
+      '.waar-pill:hover { filter:brightness(1.12); transform:translateY(-1px); }',
+      '.waar-pill-primary { background:linear-gradient(135deg, #2f80ff, #5b6dff) !important;',
+      '  border-color:rgba(255,255,255,.32) !important; color:#ffffff !important;',
+      '  box-shadow:0 6px 18px rgba(47,128,255,.35); }',
+      '.waar-pill-danger { background:rgba(255,86,99,.14) !important;',
+      '  border-color:rgba(255,86,99,.5) !important; color:#ffc4ca !important; }',
+      '.waar-secret { display:flex; flex-direction:column; gap:6px; padding-top:6px;',
+      '  border-top:1px solid rgba(255,255,255,.08); }',
+      '.waar-label { display:block; font-size:10px; font-weight:700; letter-spacing:.14em;',
+      '  text-transform:uppercase; color:#9fb6d4; }',
+      '.waar-secret .waar-label input { display:block; width:100%; margin-top:6px; padding:8px 10px;',
+      '  border-radius:10px; border:1px solid rgba(255,255,255,.17); background:rgba(4,8,14,.7);',
+      '  color:#ffffff; font-size:12px; transition:border-color .16s ease, box-shadow .16s ease; }',
+      '.waar-secret .waar-label input:focus { border-color:#5aa9ff;',
+      '  box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
+      '.waar-secret .waar-pill { align-self:flex-end; padding:6px 14px; }',
+      '.waar-disclosure { align-self:flex-start; padding:5px 11px; font-size:10px; }',
+      '.waar-subpanel { display:none; flex-direction:column; gap:8px; padding:10px;',
+      '  border-radius:12px; background:rgba(4,8,14,.55); border:1px solid rgba(255,255,255,.12);',
+      '  box-shadow:inset 0 1px 0 rgba(255,255,255,.05); }',
+      '.waar-subpanel .waar-label { margin-bottom:4px; }',
+      '.waar-subpanel select { display:block; width:100%; padding:7px 9px; border-radius:9px;',
+      '  border:1px solid rgba(255,255,255,.17); background:rgba(8,14,22,.95); color:#ffffff;',
+      '  font:12px/1.4 system-ui, sans-serif;',
+      '  transition:border-color .16s ease, box-shadow .16s ease; }',
+      '.waar-subpanel select:focus { outline:none; border-color:#5aa9ff;',
+      '  box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
+      '.waar-subpanel select:disabled { color:#8597ad; background:rgba(8,14,22,.6); cursor:not-allowed; }',
+      '.waar-subclose { align-self:flex-end; padding:4px 12px; font-size:10px; }',
+      '.waar-preview { display:none; flex-direction:column; gap:5px; padding:9px 10px;',
+      '  border-radius:10px; background:rgba(47,128,255,.08);',
+      '  border:1px solid rgba(90,169,255,.28); }',
+      '.waar-preview-label { font-size:10px; font-weight:700; letter-spacing:.14em;',
+      '  text-transform:uppercase; color:#9dc8ff; }',
+      '.waar-preview-text { max-height:120px; overflow:auto; color:#eaf3ff;',
+      '  font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;',
+      '  white-space:pre-wrap; overflow-wrap:anywhere; }',
+      '@media (prefers-reduced-motion: reduce) {',
+      '  [data-waar-ui], [data-waar-ui] * { transition:none !important; animation:none !important; }',
+      '}'
+    ].join('');
+    var panel = document.createElement('div');
+    panel.setAttribute('data-waar-ui', '');
+    setClass(panel, 'waar-panel');
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('data-waar-build', BUILD); // visible-independent live build marker
+    panel.setAttribute('aria-label', 'Auto-reply controls v' + BUILD);
+    Object.assign(panel.style, {
+      position: 'fixed', top: '16px', right: '16px', zIndex: '2147483647',
+      maxWidth: 'calc(100vw - 32px)'
+    });
+    var status = document.createElement('div');
+    status.setAttribute('data-waar-ui', '');
+    setClass(status, 'waar-status');
+    status.setAttribute('aria-live', 'polite');
+    if (document.head && document.head.appendChild &&
+        !(document.querySelector && document.querySelector('#waar-panel-style'))) {
+      document.head.appendChild(style);
+    }
+    panel.appendChild(status); // aria-live status stays the first panel child
+    els.status = status;
+
+    var header = document.createElement('div');
+    header.setAttribute('data-waar-ui', '');
+    setClass(header, 'waar-header');
+    var title = document.createElement('span');
+    title.setAttribute('data-waar-ui', '');
+    setClass(title, 'waar-title');
+    title.textContent = 'Auto-reply';
+    var version = document.createElement('span');
+    version.setAttribute('data-waar-ui', '');
+    setClass(version, 'waar-version');
+    version.textContent = 'v' + BUILD;
+    header.appendChild(title);
+    header.appendChild(version);
+    panel.appendChild(header);
+
+    var chips = document.createElement('div');
+    chips.setAttribute('data-waar-ui', '');
+    setClass(chips, 'waar-chips');
+    function chip(text) {
+      var node = document.createElement('span');
+      node.setAttribute('data-waar-ui', '');
+      setClass(node, 'waar-chip');
+      node.textContent = text;
+      chips.appendChild(node);
+      return node;
+    }
+    els.modeChip = chip('Mode: OFF');
+    els.recipientChip = chip('To: none');
+    els.pairingChip = chip('No secret');
+    els.modelChip = chip('Model: default');
+    panel.appendChild(chips);
+
+    var previewWrap = document.createElement('div');
+    previewWrap.setAttribute('data-waar-ui', '');
+    setClass(previewWrap, 'waar-preview');
+    previewWrap.style.display = 'none'; // shown only while a DRY preview exists
+    var previewLabel = document.createElement('div');
+    previewLabel.setAttribute('data-waar-ui', '');
+    setClass(previewLabel, 'waar-preview-label');
+    previewLabel.textContent = 'Dry-run message';
+    var previewText = document.createElement('div');
+    previewText.setAttribute('data-waar-ui', '');
+    setClass(previewText, 'waar-preview-text');
+    previewWrap.appendChild(previewLabel);
+    previewWrap.appendChild(previewText);
+    panel.appendChild(previewWrap);
+    els.previewWrap = previewWrap;
+    els.previewLabel = previewLabel;
+    els.previewBox = previewText;
+
+    var segment = document.createElement('div');
+    segment.setAttribute('data-waar-ui', '');
+    setClass(segment, 'waar-segment');
+    els.dryButton = addButton(segment, 'DRY mode', 'dry', 'waar-mode waar-dry');
+    els.liveButton = addButton(segment, 'Live mode', 'live', 'waar-mode waar-live', LIVE_WARNING);
+    panel.appendChild(segment);
+
+    var actions = document.createElement('div');
+    actions.setAttribute('data-waar-ui', '');
+    setClass(actions, 'waar-actions');
+    els.enableButton = addButton(actions, 'Enable for this contact', 'enable',
+      'waar-pill waar-pill-primary', 'Focused by F9; press E to enable (F8 toggles)');
+    addButton(actions, 'Disable', 'disable', 'waar-pill waar-pill-danger');
+    panel.appendChild(actions);
+
+    els.secretField = addField(panel, 'Companion pairing secret', 'password', 'Save secret',
+      function (value) { setSecret(value); });
+    els.secretWrap = els.secretField.wrap;
+    els.secretInput = els.secretField.input;
+
+    els.disclosureButton = addButton(panel, 'Model & effort', 'models', 'waar-pill waar-disclosure',
+      'Choose an optional companion model and effort');
+    var subPanel = document.createElement('div');
+    subPanel.setAttribute('data-waar-ui', '');
+    setClass(subPanel, 'waar-subpanel');
+    subPanel.style.display = 'none'; // closed by default, opened by the disclosure
+    function subLabel(text) {
+      var label = document.createElement('label');
+      label.setAttribute('data-waar-ui', '');
+      setClass(label, 'waar-label');
+      label.textContent = text;
+      return label;
+    }
+    var modelLabel = subLabel('Model');
+    els.modelSelect = document.createElement('select');
+    els.modelSelect.setAttribute('data-waar-ui', '');
+    els.modelSelect.tabIndex = 0;
+    modelLabel.appendChild(els.modelSelect);
+    subPanel.appendChild(modelLabel);
+    var effortLabel = subLabel('Effort');
+    els.effortSelect = document.createElement('select');
+    els.effortSelect.setAttribute('data-waar-ui', '');
+    els.effortSelect.tabIndex = 0;
+    effortLabel.appendChild(els.effortSelect);
+    subPanel.appendChild(effortLabel);
+    els.closeButton = addTrustedButton(subPanel, 'Close', closeSubPanel, 'waar-pill waar-subclose');
+    els.modelSelect.addEventListener('change', onModelChange);
+    els.effortSelect.addEventListener('change', onEffortChange);
+    populateModelSelect();
+    populateEffortSelect();
+    els.subPanel = subPanel;
+    panel.appendChild(subPanel);
+
+    document.body.appendChild(panel);
+    els.panel = panel;
+
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('input', function (event) {
+      if (isEditableTarget(event)) notifyComposerActivity(event.target.textContent || '');
+    }, true);
+    document.addEventListener('keydown', function (event) {
+      if (isEditableTarget(event) && event.key && event.key.length === 1 &&
+          !event.ctrlKey && !event.altKey && !event.metaKey && !state.composing) {
+        notifyComposerActivity(true);
+      }
+    }, true);
+    document.addEventListener('compositionstart', function (event) {
+      if (isEditableTarget(event)) notifyComposition('start');
+    }, true);
+    document.addEventListener('compositionend', function (event) {
+      if (isEditableTarget(event)) notifyComposition('end');
+    }, true);
+    document.addEventListener('beforeinput', function (event) {
+      if (isEditableTarget(event)) notifyBeforeInput();
+    }, true);
+    document.addEventListener('pointerdown', function (event) {
+      if (isTrusted(event) && isChatListTarget(event.target)) notifyNavigationIntent('pointer-navigation');
+    }, true);
+    document.addEventListener('click', function (event) {
+      if (isTrusted(event) && isChatListTarget(event.target)) notifyNavigationIntent('click-navigation');
+    }, true);
+    if (window.addEventListener) {
+      window.addEventListener('popstate', function () { notifyNavigationIntent('history-transition'); });
+      window.addEventListener('hashchange', function () { notifyNavigationIntent('history-transition'); });
+    }
+  }
+
+  function startObservers() {
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined' || !document.body) return;
+    var observer = new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        var target = records[i] && records[i].target;
+        if (target && target.nodeType === 1 && typeof target.closest === 'function' &&
+            target.closest('[data-waar-ui]')) continue;
+        detectTransition();
+        scan();
+        return;
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+  }
+
+  var api = {
+    state: state,
+    dom: browserDom,
+    enable: enable,
+    disable: disable,
+    goLive: goLive,
+    confirmLive: goLive, // legacy alias: live is now one deliberate step
+    requestLive: goLive,
+    setDryMode: setDryMode,
+    backToDryRun: backToDryRun,
+    toggleEnabled: toggleEnabled,
+    togglePause: togglePause,
+    setAvailability: setAvailability,
+    setSecret: setSecret,
+    saveSecret: setSecret,
+    promptForSecret: promptForSecret,
+    fetchModels: fetchModels,
+    toggleSubPanel: toggleSubPanel,
+    applyCatalog: applyCatalog,
+    normalizeCatalog: normalizeCatalog,
+    openSubPanel: openSubPanel,
+    closeSubPanel: closeSubPanel,
+    onModelChange: onModelChange,
+    onEffortChange: onEffortChange,
+    buildReplyPayload: buildReplyPayload,
+    notifyComposerActivity: notifyComposerActivity,
+    notifyComposition: notifyComposition,
+    notifyBeforeInput: notifyBeforeInput,
+    notifyNavigationIntent: notifyNavigationIntent,
+    detectTransition: detectTransition,
+    scan: scan,
+    cancelPending: cancelPending,
+    resolveIdentity: resolveIdentity,
+    parseRowTimestamp: parseRowTimestamp,
+    rowDirection: rowDirection,
+    stampDirection: stampDirection,
+    deliverKey: onKey,
+    deliverClick: onButtonClick,
+    render: render
+  };
+
+  installUI();
+  startObservers();
+  render();
+
+  /*__WAAR_TEST_HOOK__*/
+})();
