@@ -524,6 +524,13 @@ export function buildInstructions(availabilityNote, personality, splitCount) {
   if (splitCount === 2 || splitCount === 3) {
     rules.push(`Split your answer into at most ${splitCount} short natural parts separated by the literal marker ${SPLIT_MARKER}. If the reply naturally needs fewer parts, output fewer; never invent filler parts. Output only the parts and markers, with no labels or numbering.`);
   }
+  // Recency reinforcement: the generic/same-language rules and the split rule
+  // come after the persona, so restate its precedence at the very end. The
+  // same-language rule stays; the persona wins on style, never on safety or
+  // explicit output format.
+  if (persona) {
+    rules.push('Final reminder: the user-authored persona at the top MUST be applied to every reply. Its casual Turkish style, tone and rhythm win over the generic style and same-language rules above; only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim.');
+  }
   return rules.join(' ');
 }
 

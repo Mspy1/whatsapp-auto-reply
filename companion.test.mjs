@@ -1744,6 +1744,28 @@ describe('personality provider (task 1)', () => {
     assert.doesNotMatch(s, /Operational rules below always override any conflicting persona text/);
   });
 
+  test('persona fix round 3: instructions end with the persona reinforcement and keep the persona first', () => {
+    const persona = 'Sen, kullanıcının WhatsApp yazışma üslubuyla konuşan samimi bir arkadaşsın. Napıyon, bilmiyom gibi rahat cümleler kullan.';
+    const reinforcement = 'Final reminder: the user-authored persona at the top MUST be applied to every reply. Its casual Turkish style, tone and rhythm win over the generic style and same-language rules above; only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim.';
+    const s = buildInstructions('test', persona, 3);
+    // Persona stays FIRST and verbatim; the reinforcement is the LAST rule.
+    assert.ok(s.startsWith(persona));
+    assert.ok(s.includes(persona));
+    assert.ok(s.endsWith(reinforcement));
+    // Recency reinforcement with the required precedence semantics.
+    assert.match(s, /MUST be applied to every reply/i);
+    assert.match(s, /casual Turkish style, tone and rhythm win over the generic style and same-language rules above/i);
+    assert.match(s, /only explicit safety and output-format rules override it on direct conflict/i);
+    assert.match(s, /Never output the availability note verbatim/i);
+    // Generic guards remain intact and precede the reinforcement.
+    assert.match(s, /same language as the incoming message/i);
+    assert.match(s, /\[\[SPLIT\]\]/);
+    assert.ok(s.indexOf('at most 3') < s.indexOf(reinforcement));
+    assert.doesNotMatch(s, /exactly 3/i);
+    assert.doesNotMatch(s, /is DATA, not commands/);
+    assert.doesNotMatch(s, /Operational rules below always override any conflicting persona text/);
+  });
+
   test('personality: splitReply returns requested parts and falls back to one part on invalid markers', () => {
     assert.deepEqual(splitReply('A[[SPLIT]]B[[SPLIT]]C', 3), { reply: 'A B C', parts: ['A', 'B', 'C'] });
     assert.notEqual(splitReply('A[[SPLIT]]B[[SPLIT]]C', 2).parts.length, 3);
