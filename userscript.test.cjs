@@ -138,6 +138,17 @@ function makeRow(jid, id, opts = {}) {
     element: { tag: 'div' }
   };
 }
+const TEST_UUID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uuidCrypto = (values) => ({ randomUUID: () => values.shift() || TEST_UUID });
+const bytesCrypto = () => ({
+  getRandomValues(arr) {
+    for (let i = 0; i < arr.length; i++) arr[i] = (i * 17 + 3) & 255;
+    return arr;
+  }
+});
+const payloadOf = (h, index = 0) => JSON.parse(h.requests[index].details.data);
+
 const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
 const freshRow = (jid, id, text) => makeRow(jid, id, { text, timeISO: isoAgo(60000) });
 const staleRow = (jid, id, text) => makeRow(jid, id, { text, timeISO: isoAgo(3600000) });
@@ -163,6 +174,12 @@ function failModel(h, status = 503) {
   request.onload({ status, responseText: 'not json' });
 }
 function trustedClick(el) { el.dispatchEvent({ type: 'click', isTrusted: true }); }
+function nodesWithClass(root, name) {
+  return root.querySelectorAll('*').filter((el) => String(el.getAttribute('class') || '').includes(name));
+}
+function allText(node) {
+  return String(node.textContent || '') + (node.children || []).map(allText).join('');
+}
 function finishWait(h) { if (h.fixture && h.fixture.footerWatch) h.fixture.footerWatch(); }
 function sendOnce(h) {
   h.api.enable();
@@ -294,6 +311,7 @@ function makeHarness(options = {}) {
     confirm: () => true,
     __WAAR_TEST_HOOK_7f3a__: (exposed) => { api = exposed; }
   };
+  if (options.crypto !== undefined) sandbox.crypto = options.crypto;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -440,6 +458,7 @@ function makeBrowserHarness(options = {}) {
     getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     __WAAR_TEST_HOOK_7f3a__: (exposed) => { api = exposed; }
   };
+  if (options.crypto !== undefined) sandbox.crypto = options.crypto;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -488,13 +507,20 @@ test('production source is scoped, sandboxed and does not expose the test hook',
   assert.match(SOURCE, /Kişi bilgisi/);
   assert.match(SOURCE, /Contact info/);
   assert.match(SOURCE, /DD\.MM\.YYYY/);
-  assert.match(SOURCE, /@version      0\.6\.5/);
+  assert.match(SOURCE, /@version      0\.7\.1/);
+  assert.match(SOURCE, /waar\.conversationIds/);
+  assert.match(SOURCE, /randomUUID/);
+  assert.match(SOURCE, /getRandomValues/);
+  assert.match(SOURCE, /payload\.conversationId/);
+  assert.match(SOURCE, /AI: ON/);
+  assert.match(SOURCE, /AI: OFF/);
+  assert.doesNotMatch(SOURCE, /dryRun|lastPreview|setDryMode|backToDryRun|goLive|confirmLive|requestLive|waar-preview|waar-mode|DRY mode|Live mode|Preview ready|Dry-run/i,
+    '0.7.0 has only enabled/disabled: no dry-run state, controls, preview or aliases');
   assert.match(SOURCE, /\/models/);
   assert.match(SOURCE, /waar\.model|MODEL_KEY/);
   assert.match(SOURCE, /waar\.provider|PROVIDER_KEY/);
   assert.match(SOURCE, /waar\.effort|EFFORT_KEY/);
   assert.match(SOURCE, /getSidebarTitleProblem/);
-  assert.match(SOURCE, /waar-preview/);
   const paneFn = /getPaneKey: function \(\) \{[\s\S]*?\n    \}/.exec(SOURCE);
   assert.ok(paneFn, 'getPaneKey exists');
   assert.doesNotMatch(paneFn[0], /getSelectedChatRowKey/);
@@ -505,8 +531,9 @@ test('production source is scoped, sandboxed and does not expose the test hook',
   assert.match(SOURCE, /waar-panel-style/);
   assert.match(SOURCE, /prefers-reduced-motion/);
   assert.match(SOURCE, /backdrop-filter:blur/);
-  assert.match(SOURCE, /waar-active/);
+  assert.match(SOURCE, /waar-chip-live/);
   assert.doesNotMatch(SOURCE, /Confirm live|step 1 of 2|step 2 of 2|Pause \/ Resume|Back to dry run|Set availability note|Save note/i);
+  assert.doesNotMatch(SOURCE, /automated messaging can put your account at risk/i, 'no such notice is needed here');
   assert.doesNotMatch(SOURCE, /window\.prompt|window\.confirm|nativePrompt|nativeConfirm/);
   assert.match(SOURCE, /data-waar-ui.*button:focus|button:focus[\s\S]{0,80}color/);
   assert.match(SOURCE, /\/\*__WAAR_TEST_HOOK__\*\//);
@@ -516,8 +543,9 @@ test('production source is scoped, sandboxed and does not expose the test hook',
   assert.doesNotMatch(SOURCE, /localStorage|sessionStorage/);
 });
 
-test('live confirmation shows a factual account-risk notice', () => {
-  assert.match(SOURCE, /automated messaging can put your account at risk/i);
+test('no live/dry mode language remains in the 0.7.0 source', () => {
+  assert.doesNotMatch(SOURCE, /automated messaging can put your account at risk/i);
+  assert.doesNotMatch(SOURCE, /Live mode|DRY mode|dry run|goLive|confirmLive/i);
 });
 
 // ---------------------------------------------------------------------------
@@ -526,14 +554,25 @@ test('live confirmation shows a factual account-risk notice', () => {
 
 const DEFAULT_NOTE = 'Şu anda çalışıyorum; en kısa sürede yanıtlayacağım.';
 
-test('fresh reload starts disabled, dry, unselected with the default note', () => {
+test('fresh reload starts disabled and unselected with the default note', () => {
   const h = makeHarness();
   assert.equal(h.api.state.paused, true);
-  assert.equal(h.api.state.dryRun, true);
+  assert.equal(h.api.state.dryRun, undefined, 'no dry-run state exists');
   assert.equal(h.api.state.selectedJid, null);
   assert.equal(h.api.state.availability, DEFAULT_NOTE);
   assert.equal(h.gmValues.get('waar.availability'), DEFAULT_NOTE);
   assert.ok(h.api.state.availability.length >= 1 && h.api.state.availability.length <= 500);
+});
+
+test('disabled sends nothing, even for a fresh verified incoming row', () => {
+  const h = makeHarness();
+  configure(h);
+  assert.equal(h.api.state.paused, true, 'a reload never auto-enables');
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_OFF1`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'no /reply POST while disabled');
+  assert.equal(h.fixture.sendClicks, 0, 'nothing typed or sent');
+  assert.equal(h.fixture.composerText, '');
 });
 
 test('a stored availability note is reused and there is no note editor', () => {
@@ -543,13 +582,13 @@ test('a stored availability note is reused and there is no note editor', () => {
   assert.doesNotMatch(SOURCE, /Save note|Set availability note/i);
 });
 
-test('enabling stores JID only and stays dry', () => {
+test('enabling stores JID only and immediately arms automatic sending', () => {
   const h = makeHarness();
   assert.equal(h.api.enable(), true);
   assert.equal(h.api.state.selectedJid, '14155550100@c.us');
   assert.equal(h.api.state.selectedDigits, '14155550100');
   assert.equal(h.api.state.paused, false);
-  assert.equal(h.api.state.dryRun, true);
+  assert.equal(h.api.state.dryRun, undefined);
   assert.doesNotMatch(JSON.stringify(h.api.state), /Alice/);
 });
 
@@ -648,7 +687,6 @@ test('request is exact; the availability note stays within 1-500 chars', () => {
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
   h.api.scan();
   const details = h.requests[0].details;
@@ -696,10 +734,10 @@ test('pairing secret stays in GM values and out of the page', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Preview verification / mode transitions / burst FIFO
+// Result verification / cancellation / burst FIFO
 // ---------------------------------------------------------------------------
 
-test('dry-run preview requires token, pause and recipient verification', () => {
+test('recipient verification before completion aborts the reply and never sends', () => {
   const h = makeHarness();
   configure(h);
   h.api.enable();
@@ -709,12 +747,12 @@ test('dry-run preview requires token, pause and recipient verification', () => {
   const request = h.requests[0];
   h.fixture.header = 'Alice Smith';
   h.api.scan();
-  complete(request, 'Bu preview gösterilmemeli.');
-  assert.equal(h.api.state.lastPreview, null);
+  complete(request, 'Bu yanıt gönderilmemeli.');
   assert.equal(h.fixture.sendClicks, 0);
+  assert.equal(h.fixture.composerText, '');
 });
 
-test('pending dry inference is aborted on Dry->Live and never promoted', () => {
+test('re-enabling aborts in-flight inference and never promotes a stale reply', () => {
   const h = makeHarness();
   configure(h);
   h.api.enable();
@@ -722,7 +760,7 @@ test('pending dry inference is aborted on Dry->Live and never promoted', () => {
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
   h.api.scan();
   const request = h.requests[0];
-  assert.equal(h.api.confirmLive(), true);
+  assert.equal(h.api.enable(), true);
   assert.equal(request.aborted, true);
   assert.equal(h.api.state.pending, null);
   complete(request, 'Eski yanıt.');
@@ -730,8 +768,8 @@ test('pending dry inference is aborted on Dry->Live and never promoted', () => {
   assert.equal(h.fixture.composerText, '');
 });
 
-test('re-enable, note change and mode change abort in-flight requests', () => {
-  for (const action of ['enable', 'note', 'live']) {
+test('re-enable, note change and secret change abort in-flight requests', () => {
+  for (const action of ['enable', 'note', 'secret']) {
     const h = makeHarness();
     configure(h);
     h.api.enable();
@@ -741,7 +779,7 @@ test('re-enable, note change and mode change abort in-flight requests', () => {
     const request = h.requests[0];
     if (action === 'enable') h.api.enable();
     if (action === 'note') h.api.setAvailability('Now I am free.');
-    if (action === 'live') h.api.confirmLive();
+    if (action === 'secret') h.api.setSecret('another-secret');
     assert.equal(request.aborted, true, `${action} must abort`);
     complete(request, 'Ignore this.');
     assert.equal(h.fixture.sendClicks, 0);
@@ -753,7 +791,6 @@ test('burst arrivals are queued FIFO, generated sequentially, and discarded on p
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_B1`, 'bir'));
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_B2`, 'iki'));
   h.api.scan();
@@ -767,7 +804,6 @@ test('burst arrivals are queued FIFO, generated sequentially, and discarded on p
   configure(paused);
   paused.api.enable();
   armFreshness(paused);
-  paused.api.confirmLive();
   paused.fixture.rows.push(freshRow(paused.jid, `false_${paused.jid}_B1`, 'bir'));
   paused.fixture.rows.push(freshRow(paused.jid, `false_${paused.jid}_B2`, 'iki'));
   paused.api.scan();
@@ -841,7 +877,6 @@ test('chat switch cancels a delayed AI response', () => {
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
   h.api.scan();
   const request = h.requests[0];
@@ -863,7 +898,6 @@ test('trusted navigation intent cancels even before the DOM snapshot changes (A-
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
   h.api.scan();
   const request = h.requests[0];
@@ -881,8 +915,7 @@ test('composition start, beforeinput and typing cancel even with a blank compose
     configure(h);
     h.api.enable();
     armFreshness(h);
-    h.api.confirmLive();
-    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+      h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
     h.api.scan();
     const request = h.requests[0];
     if (trigger === 'composition') h.api.notifyComposition('start');
@@ -899,7 +932,6 @@ test('captured root/header/composer identity changes cancel pending work', () =>
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
   h.api.scan();
   const request = h.requests[0];
@@ -926,7 +958,6 @@ test('redrawn message is not answered twice', () => {
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   const id = `false_${h.jid}_M1`;
   h.fixture.rows.push(freshRow(h.jid, id, 'tek mesaj'));
   h.api.scan();
@@ -948,7 +979,6 @@ test('no Send control before insertion; verified reference clicked after inserti
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   assert.equal(h.api.dom.getFooterSendControl(), null);
   h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
@@ -971,7 +1001,6 @@ test('duplicate visible composer refuses insertion (browser DOM)', () => {
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   const second = new El('div', { 'contenteditable': 'true', 'data-testid': 'conversation-composer', role: 'textbox' });
   h.footer.appendChild(second);
   h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
@@ -987,8 +1016,7 @@ test('recipient changes after focus or insertion abort and clear only our own dr
     configure(h);
     h.api.enable();
     armFreshness(h);
-    h.api.confirmLive();
-    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
+      h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
     h.api.scan();
     const request = h.requests[0];
     const change = () => {
@@ -1009,7 +1037,6 @@ test('composer ownership failure blocks send', () => {
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
   h.api.scan();
   h.fixture.composerOwned = false;
@@ -1023,26 +1050,25 @@ test('plain-text body only: caption/media rows are ignored (browser DOM)', () =>
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   h.addRow(`false_${h.jid}_M1`, null, { caption: 'sadece başlık', timeISO: isoAgo(60000) });
   h.api.scan();
   assert.equal(h.requests.length, 0);
 });
 
-test('dry run previews exact recipient and reply without sending', () => {
+test('Enable alone sends the real reply: one /reply POST, composer insert and Send click', () => {
   const h = makeHarness();
   configure(h);
   h.api.enable();
   armFreshness(h);
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'merhaba'));
   h.api.scan();
+  assert.equal(h.requests.length, 1, 'exactly one /reply POST');
   complete(h.requests[0], 'Merhaba! Kısa bir not bıraktım.');
-  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
-  assert.equal(view.preview.recipient, '14155550100');
-  assert.equal(view.preview.jid, '14155550100@c.us');
-  assert.equal(view.preview.reply, 'Merhaba! Kısa bir not bıraktım.');
-  assert.equal(h.fixture.sendClicks, 0);
-  assert.equal(h.fixture.composerText, '');
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1, 'the Send control was clicked');
+  assert.equal(h.fixture.clickedSendEl, h.fixture.sendEl);
+  assert.equal(h.api.state.lastPreview, undefined, 'no preview state exists');
+  assert.equal(h.fixture.statuses[h.fixture.statuses.length - 1].preview, undefined);
 });
 
 test('explorer plain-text wrapper is read without textContent fallback', () => {
@@ -1051,7 +1077,6 @@ test('explorer plain-text wrapper is read without textContent fallback', () => {
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   h.addRow(`false_${h.jid}_M1`, 'merhaba', {
     explorer: true, timeISO: isoAgo(60000)
   });
@@ -1066,7 +1091,6 @@ test('2026 Send icon variant is accepted', () => {
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
   let button = null;
@@ -1094,12 +1118,11 @@ test('opaque bare message IDs fail closed without a verified named contact', () 
   assert.equal(h.requests.length, 0);
 });
 
-test('live mode sends synchronously after full verification', () => {
+test('enabled AI sends synchronously after full verification', () => {
   const h = makeHarness();
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'selam'));
   h.api.scan();
   complete(h.requests[0], 'Selam! Şu an kısaca cevap verebilirim.');
@@ -1138,7 +1161,6 @@ test('native contenteditable insertion requires the exact active editable', () =
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
   let button = null;
@@ -1174,7 +1196,6 @@ test('HTTP 401/503 are reported usefully without exposing response bodies', () =
     configure(h);
     h.api.enable();
     armFreshness(h);
-    h.api.confirmLive();
     h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'hi'));
     h.api.scan();
     h.requests[0].onload({
@@ -1185,7 +1206,7 @@ test('HTTP 401/503 are reported usefully without exposing response bodies', () =
     const view = h.fixture.statuses[h.fixture.statuses.length - 1];
     assert.match(view.error, /pairing secret|not ready|signed out/i);
     assert.doesNotMatch(view.error, /SIR_SECRET_OR_BODY/);
-    assert.equal(h.api.state.lastPreview, null);
+    assert.equal(h.api.state.lastPreview, undefined);
   }
 });
 
@@ -1212,7 +1233,7 @@ test('named active chat with opaque bare message IDs is accepted', () => {
   }));
   h.api.scan();
   assert.equal(h.requests.length, 1);
-  assert.equal(h.fixture.sendClicks, 0); // still dry
+  assert.equal(h.fixture.sendClicks, 0); // no Send before the companion answers
 });
 
 test('English contact-info label variant works; group and mismatched labels fail', () => {
@@ -1272,7 +1293,6 @@ test('equal-title switch cancels via pane, header element, row key and anchors',
   configure(h);
   assert.equal(h.api.enable(), true);
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(makeRow('', 'BARE1', {
     text: 'merhaba', incoming: true, timeISO: isoAgo(60000)
   }));
@@ -1295,7 +1315,6 @@ test('a chat-list position change alone does not cancel; ambiguous sidebar title
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.rows.push(makeRow('', 'BARE1', {
     text: 'merhaba', incoming: true, timeISO: isoAgo(60000)
   }));
@@ -1311,17 +1330,16 @@ test('a chat-list position change alone does not cancel; ambiguous sidebar title
   assert.equal(h.api.state.paused, true);
 });
 
-test('changing the selected chat keeps the userscript in dry run', () => {
+test('re-enabling a newly selected chat arms sending again', () => {
   const h = nameHarness();
   configure(h);
-  h.api.enable();
-  h.api.confirmLive();
-  assert.equal(h.api.state.dryRun, false);
   assert.equal(h.api.enable(), true);
-  assert.equal(h.api.state.dryRun, true, 'mode must reset to dry after a new selection');
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.paused, false, 'a new selection is active immediately, no preview mode');
 });
 
-test('live day-first dotted timestamp grammar is accepted', () => {
+test('day-first dotted timestamp grammar is accepted', () => {
   const h = makeHarness();
   configure(h);
   h.api.enable();
@@ -1464,8 +1482,8 @@ test('modern glass panel keeps its head style and minimal aria-live status (brow
   const h = makeBrowserHarness({ header: 'Ali Veli' });
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   assert.ok(panel, 'panel exists');
-  assert.equal(panel.getAttribute('data-waar-build'), '0.6.5');
-  assert.match(panel.getAttribute('aria-label') || '', /0\.6\.5/);
+  assert.equal(panel.getAttribute('data-waar-build'), '0.7.1');
+  assert.match(panel.getAttribute('aria-label') || '', /0\.7\.1/);
   assert.equal(panel.getAttribute('class'), 'waar-panel');
   const styleNode = h.head.children.find((node) => node.id === 'waar-panel-style');
   assert.ok(styleNode, 'style id lives in head, not in the panel');
@@ -1475,23 +1493,29 @@ test('modern glass panel keeps its head style and minimal aria-live status (brow
   assert.match(styleNode.textContent, /prefers-reduced-motion/);
   assert.equal(panel.children[0].getAttribute('aria-live'), 'polite');
   assert.doesNotMatch(panel.children[0].textContent, /color:#ffffff|data-waar-ui/);
-  assert.match(panel.children[0].textContent, /OFF|DRY RUN|LIVE/);
+  assert.match(panel.children[0].textContent, /AI: OFF/);
+  assert.doesNotMatch(panel.children[0].textContent, /Preview ready|DRY|LIVE/);
 });
 
-test('panel keeps the five main controls plus one model disclosure (browser DOM)', () => {
+test('panel keeps only Enable, Disable, secret, disclosure and one AI chip (browser DOM)', () => {
   const h = makeBrowserHarness();
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   const buttons = panel.querySelectorAll('button');
   assert.deepEqual(buttons.map((b) => b.textContent), [
-    'DRY mode', 'Live mode', 'Enable for this contact', 'Disable', 'Save secret',
-    'Model & effort', 'Close'
+    'Enable for this contact', 'Disable', 'Save secret', 'Model & effort', 'Close'
   ]);
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
-    /Pause|Resume|Confirm live|Back to dry run|Set availability|Save note/i);
+    /dry|live|pause|resume|confirm|back to/i);
   const inputs = panel.querySelectorAll('input');
   assert.equal(inputs.length, 1, 'only the pairing-secret field remains');
   assert.equal(inputs[0].type, 'password');
   assert.equal(panel.querySelectorAll('select').length, 2, 'Model and Effort selects');
+  assert.equal(nodesWithClass(panel, 'waar-preview').length, 0, 'no preview box');
+  assert.equal(nodesWithClass(panel, 'waar-mode').length, 0, 'no mode buttons');
+  const styleNode = h.head.children.find((node) => node.id === 'waar-panel-style');
+  assert.doesNotMatch(styleNode.textContent, /waar-preview|waar-mode|waar-segment/);
+  const chips = panel.querySelectorAll('span').filter((s) => /^AI: /.test(s.textContent));
+  assert.equal(chips.length, 1, 'exactly one AI status chip');
   const subPanel = panel.querySelectorAll('[class="waar-subpanel"]')[0];
   assert.ok(subPanel, 'the disclosure hosts a styled sub-panel');
   assert.equal(subPanel.style.display, 'none', 'closed by default');
@@ -1499,47 +1523,33 @@ test('panel keeps the five main controls plus one model disclosure (browser DOM)
     'keyboard focus order is preserved');
 });
 
-test('mode buttons and status chips show the active mode (browser DOM)', () => {
+test('the AI chip shows ON/OFF and the selected contact (browser DOM)', () => {
   const h = makeBrowserHarness();
   const panel = h.body.querySelectorAll('[role="group"]')[0];
-  const buttons = panel.querySelectorAll('button');
-  const dry = buttons.find((b) => b.textContent === 'DRY mode');
-  const live = buttons.find((b) => b.textContent === 'Live mode');
-  const chips = () => panel.querySelectorAll('span').filter((s) =>
-    /^(Mode:|To:|Paired$|No secret$)/.test(s.textContent));
+  const chip = () => panel.querySelectorAll('span').find((s) => /^AI: /.test(s.textContent));
 
-  assert.doesNotMatch(dry.getAttribute('class'), /waar-active/);
-  assert.doesNotMatch(live.getAttribute('class'), /waar-active/);
-  assert.ok(chips().some((c) => c.textContent === 'Mode: OFF' && /waar-chip-off/.test(c.getAttribute('class'))));
+  assert.equal(chip().textContent, 'AI: OFF · To: none');
+  assert.match(chip().getAttribute('class'), /waar-chip-off/);
 
   h.api.enable();
-  assert.match(dry.getAttribute('class'), /waar-active/);
-  assert.doesNotMatch(live.getAttribute('class'), /waar-active/);
-  assert.ok(chips().some((c) => c.textContent === 'Mode: DRY' && /waar-chip-dry/.test(c.getAttribute('class'))));
-  assert.ok(chips().some((c) => /^To: (?!none$)/.test(c.textContent)), 'recipient chip');
-
-  h.api.goLive();
-  assert.doesNotMatch(dry.getAttribute('class'), /waar-active/);
-  assert.match(live.getAttribute('class'), /waar-active/);
-  assert.ok(chips().some((c) => c.textContent === 'Mode: LIVE' && /waar-chip-live/.test(c.getAttribute('class'))));
+  assert.equal(chip().textContent, 'AI: ON · To: +1 415 555 0100');
+  assert.match(chip().getAttribute('class'), /waar-chip-live/);
+  assert.match(panel.children[0].textContent, /To: \+1 415 555 0100/);
 
   h.api.disable();
-  assert.doesNotMatch(dry.getAttribute('class'), /waar-active/);
-  assert.doesNotMatch(live.getAttribute('class'), /waar-active/);
-  assert.ok(chips().some((c) => c.textContent === 'Mode: OFF'));
+  assert.equal(chip().textContent, 'AI: OFF · To: none');
+  assert.match(chip().getAttribute('class'), /waar-chip-off/);
 });
 
-test('Live mode is one deliberate step with a factual risk notice, no native dialog', () => {
+test('Enable is the only arming step and needs no confirmation or extra gesture', () => {
   const h = makeHarness();
-  h.api.enable();
-  assert.equal(h.api.state.dryRun, true);
-  assert.equal(h.api.goLive(), true, 'a single button switches to live');
-  assert.equal(h.api.state.dryRun, false);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.paused, false);
+  assert.equal(h.api.state.dryRun, undefined);
   assert.equal(h.api.state.liveArmed, undefined, 'no two-step arming state');
-  assert.equal(h.prompts.length, 0);
-  assert.match(SOURCE, /automated messaging can put your account at risk/i);
-  h.api.setDryMode();
-  assert.equal(h.api.state.dryRun, true, 'DRY mode button returns to dry run');
+  assert.equal(h.prompts.length, 0, 'no blocking native prompt or confirmation');
+  h.api.disable();
+  assert.equal(h.api.state.paused, true);
 });
 
 test('F8 toggles Enable/Disable, F9 focuses Enable, secret-field keys are ignored (browser DOM)', () => {
@@ -1555,7 +1565,6 @@ test('F8 toggles Enable/Disable, F9 focuses Enable, secret-field keys are ignore
   h.api.deliverKey(key('F8'));
   assert.equal(h.api.state.paused, true, 'F8 disables');
   assert.equal(h.api.state.selectedKey, '', 'Disable clears the selection');
-  assert.equal(h.api.state.dryRun, true);
 
   h.api.deliverKey(key('F9'));
   assert.equal(enableButton.focused, true, 'F9 focuses Enable');
@@ -1564,8 +1573,13 @@ test('F8 toggles Enable/Disable, F9 focuses Enable, secret-field keys are ignore
   assert.equal(h.api.state.paused, false);
   h.api.deliverKey(key('F8', { target: secretInput }));
   assert.equal(h.api.state.paused, false, 'F8 ignored while the secret field is focused');
+  h.api.deliverKey(key('F8', { target: h.composer }));
+  assert.equal(h.api.state.paused, false, 'F8 ignored while typing in the chat composer');
+  enableButton.focused = false;
   h.api.deliverKey(key('F9', { target: secretInput }));
-  assert.equal(enableButton.focused, true, 'F9 ignored while the secret field is focused');
+  assert.equal(enableButton.focused, false, 'F9 ignored while the secret field is focused');
+  h.api.deliverKey(key('F9', { target: h.composer }));
+  assert.equal(enableButton.focused, false, 'F9 ignored in the composer');
 });
 
 // ---------------------------------------------------------------------------
@@ -1714,7 +1728,7 @@ test('model shortcuts are ignored while a select is focused', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 0.6.2: stable chat binding, disclosure robustness, dry-run preview box
+// 0.6.2/0.7.0: stable chat binding, disclosure robustness, live send
 // ---------------------------------------------------------------------------
 
 test('chat-list reorder with the same unique title never pauses a fresh message (browser DOM)', () => {
@@ -1722,7 +1736,6 @@ test('chat-list reorder with the same unique title never pauses a fresh message 
   configure(h);
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.goLive();
   const stableRow = h.body.querySelectorAll('[role="row"][data-testid="chat-row-A"]')[0];
   assert.ok(stableRow, 'selected sidebar row exists');
   assert.equal(h.api.dom.getSelectedChatRowKey(), 'chat-row-A');
@@ -1832,35 +1845,33 @@ test('the disclosure opens with empty disabled selects when unpaired or the cata
   assert.match(fp.children[0].textContent, /Model list unavailable; using companion default\./);
 });
 
-test('dry-run reply appears only in the read-only preview box, never as HTML (browser DOM)', () => {
+test('Enable alone: one POST, exact composer insert and Send click; no preview box exists (browser DOM)', () => {
   const h = makeBrowserHarness();
   configure(h);
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
   const panel = h.body.querySelectorAll('[role="group"]')[0];
-  const wrap = panel.querySelectorAll('[class="waar-preview"]')[0];
-  const label = panel.querySelectorAll('[class="waar-preview-label"]')[0];
-  const box = panel.querySelectorAll('[class="waar-preview-text"]')[0];
-  assert.equal(wrap.style.display, 'none', 'hidden when no preview exists');
-  assert.equal(box.textContent, '');
+  assert.equal(nodesWithClass(panel, 'waar-preview').length, 0);
 
-  h.addRow(`false_${h.jid}_PREV1`, 'selam', { timeISO: isoAgo(60000) });
+  h.addRow(`false_${h.jid}_LIVE1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
+  assert.equal(h.requests.length, 1, 'one /reply POST from Enable alone');
+  let button = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!button) button = h.makeSendControl();
+    return originalSet(el, text);
+  };
   const reply = '<img src=x onerror="this.title=1"> Merhaba <b>ali</b>';
   complete(h.requests[0], reply);
-  assert.equal(h.api.state.dryRun, true, 'still in DRY mode');
-  assert.equal(wrap.style.display, 'block');
-  assert.equal(label.textContent, 'Dry-run message');
-  assert.equal(box.textContent, reply, 'exact preview text via textContent');
+  h.triggerObserver();
+  assert.equal(h.composer.textContent, reply, 'exact reply inserted as text');
+  assert.ok(button && button.clicks >= 1, 'the Send control was clicked');
   assert.equal(h.body.querySelectorAll('img').length, 0, 'no HTML injection from the reply');
   const statusText = panel.children[0].textContent;
-  assert.match(statusText, /Preview ready/);
-  assert.doesNotMatch(statusText, /Merhaba <b>ali<\/b>/, 'full reply is not duplicated in the status');
-  assert.equal(h.composer.textContent, '', 'nothing was sent in dry run');
-
-  h.api.goLive();
-  assert.equal(wrap.style.display, 'none', 'hidden in LIVE to avoid a dry-run ambiguity');
-  assert.equal(box.textContent, '');
+  assert.match(statusText, /AI: ON/);
+  assert.doesNotMatch(statusText, /Preview ready|dry-run/i);
+  assert.equal(h.api.state.lastPreview, undefined);
 });
 
 test('bounded Send wait: async mount is clicked; stale context aborts without send', () => {
@@ -1868,7 +1879,6 @@ test('bounded Send wait: async mount is clicked; stale context aborts without se
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.autoSendControl = false;
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_W1`, 'selam'));
   h.api.scan();
@@ -1882,7 +1892,6 @@ test('bounded Send wait: async mount is clicked; stale context aborts without se
   configure(stale);
   stale.api.enable();
   armFreshness(stale);
-  stale.api.confirmLive();
   stale.fixture.autoSendControl = false;
   stale.fixture.rows.push(freshRow(stale.jid, `false_${stale.jid}_W1`, 'selam'));
   stale.api.scan();
@@ -1899,7 +1908,6 @@ test('timeout clears only the exact own draft; duplicate insertion never sends',
   configure(timed);
   timed.api.enable();
   armFreshness(timed);
-  timed.api.confirmLive();
   timed.fixture.autoSendControl = false;
   timed.fixture.rows.push(freshRow(timed.jid, `false_${timed.jid}_W1`, 'selam'));
   timed.api.scan();
@@ -1913,7 +1921,6 @@ test('timeout clears only the exact own draft; duplicate insertion never sends',
   configure(doubled);
   doubled.api.enable();
   armFreshness(doubled);
-  doubled.api.confirmLive();
   doubled.fixture.rows.push(freshRow(doubled.jid, `false_${doubled.jid}_W1`, 'selam'));
   doubled.api.scan();
   const originalSet = doubled.api.dom.setElementText;
@@ -1931,7 +1938,6 @@ test('async Lexical commit: no Send until exact draft text appears', () => {
   configure(h);
   h.api.enable();
   armFreshness(h);
-  h.api.confirmLive();
   h.fixture.asyncCommit = true;
   h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_ASYNC`, 'selam'));
   h.api.scan();
@@ -2102,7 +2108,7 @@ test('two-title selected row: exact name wins and a changing preview does not ca
   h.api.setAvailability('I can reply briefly.');
   assert.equal(h.api.enable(), true);
   h.api.state.baselineAt = Date.now() - 120000;
-  assert.equal(h.api.confirmLive(), true);
+  assert.equal(h.api.state.paused, false, 'enabled and armed without a second step');
   h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
   const request = h.requests[0];
@@ -2150,7 +2156,7 @@ test('non-text rows do not block named-contact verification (browser DOM)', () =
 });
 
 // ---------------------------------------------------------------------------
-// 0.6.4/0.6.5: one unprovable row can never pause a verified 1:1 chat
+// 0.6.4/0.7.0: one unprovable row can never pause a verified 1:1 chat
 // ---------------------------------------------------------------------------
 
 test('one ambiguous text row is skipped while a fresh Waffle message still sends (browser DOM)', () => {
@@ -2218,7 +2224,7 @@ test('exact live Waffle row shape starts generation even with non-text rows pres
   h.api.setSecret('pair-secret-123');
   h.api.setAvailability('I can reply briefly.');
   assert.equal(h.api.enable(), true);
-  assert.equal(h.api.goLive(), true, 'live mode as in the blocked session');
+  assert.equal(h.api.state.paused, false, 'armed immediately, as needed in the blocked session');
   armFreshness(h);
 
   // The four live rows with no strict text body / no sender stamp.
@@ -2258,7 +2264,6 @@ test('Turkish Gönder send control is accepted (browser DOM)', () => {
   h.api.setAvailability('I can reply briefly.');
   h.api.enable();
   h.api.state.baselineAt = Date.now() - 120000;
-  h.api.confirmLive();
   h.addRow(`false_${h.jid}_M1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
   let button = null;
@@ -2273,4 +2278,163 @@ test('Turkish Gönder send control is accepted (browser DOM)', () => {
   };
   complete(h.requests[0], 'Selam!');
   assert.ok(button && button.clicks >= 1);
+});
+
+// ---------------------------------------------------------------------------
+// 0.7.1: local opaque per-conversation memory (no recipient metadata sent)
+// ---------------------------------------------------------------------------
+
+test('Enable includes an opaque conversationId generated locally from a UUID', () => {
+  const h = makeHarness({ crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.conversationId, TEST_UUID);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  const payload = payloadOf(h);
+  assert.deepEqual(Object.keys(payload).sort(), ['availability', 'conversationId', 'message']);
+  assert.equal(payload.conversationId, TEST_UUID);
+  assert.match(payload.conversationId, UUID_RE);
+  const json = JSON.stringify(payload);
+  assert.doesNotMatch(json, /14155550100|c\.us|jid:|name:|Alice|Veli|Waffle/);
+});
+
+test('the same verified identity reuses its ID across messages and reloads', () => {
+  const ids = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
+  const a = makeHarness({ crypto: uuidCrypto(ids.slice()) });
+  configure(a);
+  assert.equal(a.api.enable(), true);
+  armFreshness(a);
+  a.fixture.rows.push(freshRow(a.jid, `false_${a.jid}_M1`, 'bir'));
+  a.api.scan();
+  const first = payloadOf(a).conversationId;
+  complete(a.requests[0], 'Bir cevap.');
+  finishWait(a);
+  a.fixture.rows.push(freshRow(a.jid, `false_${a.jid}_M2`, 'iki'));
+  a.api.scan();
+  assert.equal(a.requests.length, 2);
+  assert.equal(payloadOf(a, 1).conversationId, first, 'every message reuses the ID');
+
+  const saved = [...a.gmValues];
+  const map = JSON.parse(saved.find(([key]) => key === 'waar.conversationIds')[1]);
+  assert.deepEqual(Object.values(map), [first]);
+
+  const reloaded = makeHarness({ gmValues: saved, crypto: uuidCrypto(['33333333-3333-4333-8333-333333333333']) });
+  assert.equal(reloaded.api.enable(), true, 'a reload starts disabled, then Enable arms it');
+  armFreshness(reloaded);
+  reloaded.fixture.rows.push(freshRow(reloaded.jid, `false_${reloaded.jid}_M1`, 'selam'));
+  reloaded.api.scan();
+  assert.equal(payloadOf(reloaded).conversationId, first, 'reuse after reload, no new UUID');
+});
+
+test('a different verified contact gets a different opaque ID, never recipient metadata', () => {
+  const a = makeHarness({ crypto: uuidCrypto(['11111111-1111-4111-8111-111111111111']) });
+  configure(a);
+  a.api.enable();
+  armFreshness(a);
+  a.fixture.rows.push(freshRow(a.jid, `false_${a.jid}_M1`, 'bir'));
+  a.api.scan();
+  const idA = payloadOf(a).conversationId;
+
+  const b = makeHarness({
+    number: '14155550199', header: '+1 415 555 0199',
+    gmValues: [...a.gmValues],
+    crypto: uuidCrypto(['22222222-2222-4222-8222-222222222222'])
+  });
+  assert.equal(b.api.enable(), true);
+  assert.equal(b.api.state.selectedJid, '14155550199@c.us');
+  armFreshness(b);
+  b.fixture.rows.push(freshRow(b.jid, `false_${b.jid}_B1`, 'iki'));
+  b.api.scan();
+  const idB = payloadOf(b).conversationId;
+  assert.match(idB, UUID_RE);
+  assert.notEqual(idB, idA, 'a second contact receives a separate ID');
+  const json = JSON.stringify(payloadOf(b));
+  assert.doesNotMatch(json, /14155550199|c\.us|jid:|name:/);
+  const map = JSON.parse(b.gmValues.get('waar.conversationIds'));
+  assert.equal(Object.keys(map).length, 2);
+  assert.deepEqual(Object.values(map).sort(), [idA, idB].sort());
+});
+
+test('failed ID generation omits conversationId and still sends a single turn', () => {
+  for (const crypto of [
+    undefined,
+    { randomUUID() { throw new Error('entropy unavailable'); }, getRandomValues() { throw new Error('entropy unavailable'); } }
+  ]) {
+    const h = crypto ? makeHarness({ crypto }) : makeHarness();
+    configure(h);
+    assert.equal(h.api.enable(), true);
+    assert.equal(h.api.state.conversationId, '');
+    armFreshness(h);
+    h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'selam'));
+    h.api.scan();
+    const payload = payloadOf(h);
+    assert.deepEqual(Object.keys(payload).sort(), ['availability', 'message'], 'single-turn fallback');
+    complete(h.requests[0], 'Selam!');
+    finishWait(h);
+    assert.equal(h.fixture.sendClicks, 1, 'the reply is still sent');
+    assert.equal(h.gmValues.has('waar.conversationIds'), false, 'no broken map is persisted');
+  }
+});
+
+test('a corrupt stored map never sends an invalid ID to the companion', () => {
+  const h = makeHarness({
+    crypto: { randomUUID: () => TEST_UUID },
+    gmValues: [['waar.conversationIds', '{bad json']]
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.conversationId, TEST_UUID);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'selam'));
+  h.api.scan();
+  assert.ok(h.api.validConversationId(payloadOf(h).conversationId));
+});
+
+test('crypto.getRandomValues fallback creates a valid random UUID', () => {
+  const h = makeHarness({ crypto: bytesCrypto() });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const id = h.api.state.conversationId;
+  assert.match(id, UUID_RE);
+  assert.match(id, /^........-....-4...-[89ab]...-............$/i, 'v4 variant bits');
+  assert.notEqual(id, TEST_UUID, 'bytes, not a constant');
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'selam'));
+  h.api.scan();
+  assert.equal(payloadOf(h).conversationId, id);
+});
+
+test('exact /reply whitelist is kept with model, effort, provider and conversationId', () => {
+  const h = makeHarness({
+    crypto: { randomUUID: () => TEST_UUID },
+    gmValues: [['waar.model', 'gpt-5'], ['waar.provider', 'openai'], ['waar.effort', 'high']]
+  });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_M1`, 'naber?'));
+  h.api.scan();
+  const payload = payloadOf(h);
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'availability', 'conversationId', 'effort', 'message', 'model', 'provider'
+  ]);
+  assert.equal(payload.conversationId, TEST_UUID);
+  for (const key of ['jid', 'name', 'phone', 'phoneNumber', 'recipient', 'selectedKey', 'selectedJid', 'conversationIds']) {
+    assert.equal(Object.hasOwn(payload, key), false, `${key} must never be sent`);
+  }
+});
+
+test('the opaque ID and the identity map are never rendered in page text (browser DOM)', () => {
+  const h = makeBrowserHarness({ crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const text = allText(panel);
+  assert.match(text, /AI: ON/);
+  assert.equal(text.includes(TEST_UUID), false, 'the ID is not shown');
+  assert.equal(text.includes('waar.conversationIds'), false, 'the map is not shown');
+  assert.equal(text.includes('jid:'), false, 'the internal identity key is not shown');
 });

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WhatsApp One-Contact Auto-Reply (local companion, fail-closed)
 // @namespace    https://example.invalid/waar
-// @version      0.6.5
-// @description  Keyboard-operated, fail-closed auto-reply for ONE explicitly selected 1:1 chat (verified phone number or confirmed display name). Stable chat binding across chat-list reorder; simple DRY/Live controls, optional model/effort, F8 toggles Enable/Disable. Replies come from a local companion app, never from page tokens.
+// @version      0.7.1
+// @description  Keyboard-operated, fail-closed auto-reply for ONE explicitly selected 1:1 chat (verified phone number or confirmed display name). Only two states: enabled sends replies automatically, disabled does nothing. Local opaque per-conversation memory; stable chat binding; optional model/effort; F8 toggles Enable/Disable. Replies come from a local companion app, never from page tokens.
 // @match        https://web.whatsapp.com/*
 // @sandbox      DOM
 // @noframes
@@ -17,9 +17,10 @@
  * AI access (setup docs carry the provider citations): OpenAI documents a
  * supported "Sign in with ChatGPT" token-sharing flow for local apps with
  * Responses API inference. The local companion owns that flow; this script
- * holds no provider tokens and only POSTs {message, availability} to loopback
- * with a separate local pairing secret. It never reads cookies or credentials
- * from another login.
+ * holds no provider tokens and only POSTs {message, availability} plus optional
+ * model/effort/provider and an opaque conversationId to loopback with a separate
+ * local pairing secret. It never reads cookies or credentials from another login.
+ * The ID-to-contact map stays in GM values; only the random ID crosses loopback.
  *
  * Supported/fail-closed contract:
  *  - @sandbox DOM keeps the script out of MAIN_WORLD; page code cannot see it.
@@ -43,7 +44,7 @@
  *    the observed sender, expected name, text and geometry in the status.
  *  - Any switch (even to an identical title) cancels via captured root/header/
  *    composer/selected-chat-row, previous unique anchor IDs, and navigation
- *    intent. Changing the selection resets to dry run.
+ *    intent. Changing the selection re-verifies it before sending can resume.
  *  - New rows must extend the anchored bottom tail and have positive timestamp
  *    evidence: zoned <time datetime> compared to the exact enable instant, or
  *    a minute-level "[HH:mm, M/D/YYYY]", "[HH:mm, D/M/YYYY]" or the live
@@ -80,7 +81,7 @@
   if (typeof location === 'undefined' || !location) return;
   if (location.protocol !== 'https:' || location.hostname !== 'web.whatsapp.com') return;
 
-  var BUILD = '0.6.5';
+  var BUILD = '0.7.1';
   var COMPANION_URL = 'http://127.0.0.1:8765/reply';
   var MODELS_URL = 'http://127.0.0.1:8765/models';
   var SECRET_KEY = 'waar.pairingSecret';
@@ -88,9 +89,12 @@
   var MODEL_KEY = 'waar.model';
   var EFFORT_KEY = 'waar.effort';
   var PROVIDER_KEY = 'waar.provider';
+  var CONVERSATION_IDS_KEY = 'waar.conversationIds';
+  // Exactly the opaque ID shapes accepted by the companion's /reply contract.
+  var UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  var BASE64URL_ID = /^[A-Za-z0-9_-]{16,128}$/;
   var MODELS_ERROR = 'Model list unavailable; using companion default.';
   var DEFAULT_AVAILABILITY = 'Şu anda çalışıyorum; en kısa sürede yanıtlayacağım.';
-  var LIVE_WARNING = 'Live mode sends messages automatically. WhatsApp says automated messaging can put your account at risk.';
   var ANCHOR_SIZE = 5;
   var MAX_PROCESSED = 1000;
   var MAX_QUEUE = 20;
@@ -140,6 +144,66 @@
   function gmSet(key, value) {
     try { if (typeof GM_setValue === 'function') GM_setValue(key, value); } catch (e) { /* fail closed */ }
   }
+
+  function validConversationId(value) {
+    return typeof value === 'string' && (UUID_ID.test(value) || BASE64URL_ID.test(value));
+  }
+  function readConversationMap() {
+    var map = Object.create(null); // identity keys are local only, never sent
+    var raw = gmGet(CONVERSATION_IDS_KEY, '');
+    if (!raw) return map;
+    var parsed = null;
+    try { parsed = JSON.parse(String(raw)); } catch (e) { return map; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+    for (var key in parsed) {
+      if (!Object.prototype.hasOwnProperty.call(parsed, key)) continue;
+      if (!key || key.length > 256 || !validConversationId(parsed[key])) continue;
+      map[key] = parsed[key];
+    }
+    return map;
+  }
+  function newConversationId() {
+    var c = null;
+    try {
+      if (typeof crypto !== 'undefined' && crypto) c = crypto;
+      else if (typeof window !== 'undefined' && window && window.crypto) c = window.crypto;
+    } catch (e) { c = null; }
+    if (!c) return ''; // fail closed: single-turn replies without an ID
+    if (typeof c.randomUUID === 'function') {
+      try {
+        var uuid = String(c.randomUUID() || '');
+        if (validConversationId(uuid)) return uuid;
+      } catch (e) { /* try the safe fallback below */ }
+    }
+    if (typeof c.getRandomValues === 'function') {
+      try {
+        var bytes = new Uint8Array(16);
+        c.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40; // UUID v4
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+        var out = '';
+        for (var i = 0; i < 16; i++) {
+          if (i === 4 || i === 6 || i === 8 || i === 10) out += '-';
+          out += hex(bytes[i], 2);
+        }
+        return out;
+      } catch (e) { return ''; }
+    }
+    return '';
+  }
+  function ensureConversationId(identityKey) {
+    if (typeof identityKey !== 'string' || !identityKey || identityKey.length > 256) return '';
+    try {
+      var map = readConversationMap();
+      if (map[identityKey]) return map[identityKey];
+      var id = newConversationId();
+      if (!validConversationId(id)) return '';
+      map[identityKey] = id;
+      gmSet(CONVERSATION_IDS_KEY, JSON.stringify(map));
+      return id;
+    } catch (e) { return ''; }
+  }
+
   // The note has no editor in this build: reuse a stored note (1-500 chars) or
   // persist one sensible default. It is sent once per request in the payload.
   function resolveAvailability() {
@@ -167,7 +231,6 @@
 
   var state = {
     paused: true,
-    dryRun: true,
     selectedJid: null,
     selectedDigits: '',
     selectedName: '',
@@ -178,6 +241,7 @@
     model: String(gmGet(MODEL_KEY, '') || ''),
     effort: String(gmGet(EFFORT_KEY, '') || ''),
     provider: String(gmGet(PROVIDER_KEY, '') || ''),
+    conversationId: '', // opaque, local-only binding; never rendered or sent raw
     modelMeta: {},
     modelsUnavailable: false,
     modelsError: '',
@@ -202,8 +266,7 @@
     capturedRowKey: '',
     lastError: '',
     lastCancelReason: '',
-    lastBlocked: '',
-    lastPreview: null
+    lastBlocked: ''
   };
 
   var els = {};
@@ -626,9 +689,8 @@
     },
     renderStatus: function (view) {
       if (!els.status) return;
-      var mode = view.paused ? 'OFF' : (view.dryRun ? 'DRY RUN' : 'LIVE');
       var lines = [
-        mode + ' (v' + BUILD + ')',
+        (view.paused ? 'AI: OFF' : 'AI: ON') + ' (v' + BUILD + ')',
         view.recipient
           ? 'To: ' + (view.name ? view.name + ' (1:1)' : '+' + view.recipient)
           : 'To: none',
@@ -640,8 +702,6 @@
           : 'Model: companion default'
       ];
       if (view.modelUnavailable) lines.push(MODELS_ERROR);
-      if (!view.paused && !view.dryRun) lines.push(LIVE_WARNING); // factual risk, no prompt
-      if (view.preview) lines.push('Preview ready'); // full text lives in the read-only box
       if (view.blocked) lines.push('Waiting: ' + view.blocked);
       if (view.error) lines.push('Stopped: ' + view.error);
       if (view.cancelReason) lines.push('Cancelled: ' + view.cancelReason);
@@ -919,7 +979,6 @@
   function render() {
     var view = {
       paused: state.paused,
-      dryRun: state.dryRun,
       recipient: state.selectedDigits || '',
       jid: state.selectedJid || '',
       name: state.selectedName || '',
@@ -932,12 +991,6 @@
       blocked: state.lastBlocked || '',
       queueSize: state.queue.length,
       queueOverflow: state.queueOverflow,
-      preview: state.lastPreview ? {
-        recipient: state.lastPreview.recipient,
-        jid: state.lastPreview.jid,
-        message: state.lastPreview.message,
-        reply: state.lastPreview.reply
-      } : null,
       error: state.lastError ? reasonText(state.lastError) : '',
       cancelReason: state.lastCancelReason ? reasonText(state.lastCancelReason) : '',
       pending: !!state.pending
@@ -1010,6 +1063,7 @@
       state.selectedName = '';
       state.selectedKey = '';
       state.selectedPaneKey = '';
+      state.conversationId = '';
       state.paused = true;
       state.lastError = id.reason;
       state.lastBlocked = '';
@@ -1022,16 +1076,18 @@
     state.selectedName = id.name;
     state.selectedKey = identityKey(id);
     state.selectedPaneKey = id.paneKey;
+    // Local lookup keyed by the internal identity; only the random ID is sent.
+    state.conversationId = ensureConversationId(state.selectedKey);
     state.baselineIds = rows.map(function (r) { return r.id; });
     state.anchor = tail(state.baselineIds);
     state.processed = new Set(state.baselineIds);
     rebaselineTime();
-    state.dryRun = true; // changing the selection always returns to dry run
+    // Enabling is the whole arming step: the verified contact immediately
+    // receives automatically generated replies. No preview or second gesture.
     state.paused = false;
     state.lastError = '';
     state.lastCancelReason = '';
     state.lastBlocked = '';
-    state.lastPreview = null;
     resetTypingFromDom();
     captureElements();
     render(); // refresh the optional companion catalog (non-blocking)
@@ -1039,50 +1095,23 @@
     return true;
   }
 
-  // One deliberate Live mode button: recipient/pane are re-verified exactly as
-  // before, but there is no arming step, native confirm or per-message gesture.
-  function goLive() {
-    if (!state.selectedKey) return false;
-    var id = resolveIdentity();
-    if (!id.ok || !sameRecipient(id) || id.paneKey !== state.selectedPaneKey) {
-      state.lastError = id.ok ? 'recipient-not-verified-for-live' : id.reason;
-      render();
-      return false;
-    }
-    cancelPending('mode-change');
-    state.paused = false;
-    state.dryRun = false;
-    state.lastError = '';
-    captureElements();
-    render();
-    return true;
-  }
-
-  function backToDryRun() {
-    state.dryRun = true;
-    cancelPending('back-to-dry-run');
-    return true;
-  }
-  function setDryMode() { return backToDryRun(); }
-
   // Disable replaces pause: abort pending work and clear the selection.
   function disable() {
     cancelPending('disabled');
     state.paused = true;
-    state.dryRun = true;
     state.selectedJid = null;
     state.selectedDigits = '';
     state.selectedName = '';
     state.selectedKey = '';
     state.selectedRowKey = '';
     state.selectedPaneKey = '';
+    state.conversationId = '';
     state.baselineAt = 0;
     state.baselineIds = [];
     state.anchor = [];
     state.processed = new Set();
     state.lastError = '';
     state.lastBlocked = '';
-    state.lastPreview = null;
     render();
     return true;
   }
@@ -1223,6 +1252,10 @@
         if (state.provider) payload.provider = state.provider;
       }
       if (state.effort) payload.effort = state.effort;
+    }
+    // No name, phone number, JID or internal key ever enters the payload.
+    if (state.conversationId && validConversationId(state.conversationId)) {
+      payload.conversationId = state.conversationId;
     }
     return payload;
   }
@@ -1513,9 +1546,6 @@
       return;
     }
 
-    state.lastPreview = { recipient: state.selectedDigits, jid: state.selectedJid, message: message, reply: reply };
-    if (state.dryRun) { finishPending(''); return; }
-
     var editable = null;
     var inserted = false;
     state.programmaticInsert = true;
@@ -1755,7 +1785,9 @@
   function onKey(event) {
     if (!isTrusted(event) || event.repeat) return; // trusted only, no key repeat
     var target = event && event.target;
-    if (isPanelFormTarget(target)) return; // typing a secret or using a select
+    // Typing in a field never toggles or focuses the panel controls.
+    if (isPanelFormTarget(target) || isEditableTarget(event) ||
+        (target && /^(INPUT|TEXTAREA|SELECT)$/i.test(String(target.tag || target.tagName || '')))) return;
     if (event.key === 'F8') {
       event.preventDefault();
       toggleEnabled();
@@ -1780,8 +1812,6 @@
   var ACTIONS = {
     enable: enable,
     disable: disable,
-    dry: setDryMode,
-    live: goLive,
     secret: promptForSecret,
     models: toggleSubPanel,
     closeModels: closeSubPanel
@@ -1835,35 +1865,12 @@
     return { wrap: wrap, input: input };
   }
 
-  // Active mode is mirrored on the segmented buttons and the compact chip.
+  // One read-only chip is the whole UI indicator: AI ON/OFF plus the contact.
   function syncModeUI(view) {
-    if (!els.panel) return;
-    var active = !view.paused;
-    setClass(els.dryButton, 'waar-mode waar-dry' + (active && view.dryRun ? ' waar-active' : ''));
-    setClass(els.liveButton, 'waar-mode waar-live' + (active && !view.dryRun ? ' waar-active' : ''));
-    if (els.modeChip) {
-      setClass(els.modeChip, 'waar-chip ' + (view.paused ? 'waar-chip-off' :
-        view.dryRun ? 'waar-chip-dry' : 'waar-chip-live'));
-      els.modeChip.textContent = 'Mode: ' + (view.paused ? 'OFF' : view.dryRun ? 'DRY' : 'LIVE');
-    }
-    if (els.recipientChip) {
-      els.recipientChip.textContent = 'To: ' + (view.recipient ? (view.name || '+' + view.recipient) : 'none');
-    }
-    if (els.pairingChip) {
-      setClass(els.pairingChip, 'waar-chip ' + (view.pairingSet ? 'waar-chip-live' : 'waar-chip-off'));
-      els.pairingChip.textContent = view.pairingSet ? 'Paired' : 'No secret';
-    }
-    if (els.modelChip) {
-      setClass(els.modelChip, 'waar-chip ' + (view.model ? 'waar-chip-dry' : 'waar-chip-off'));
-      els.modelChip.textContent = 'Model: ' + (view.model || (view.modelUnavailable ? 'default (list offline)' : 'default'));
-    }
-    if (els.previewWrap) {
-      // In LIVE the box is hidden: a dry-run preview there would be confusing.
-      var showPreview = !!view.preview && view.dryRun;
-      els.previewWrap.style.display = showPreview ? 'block' : 'none';
-      if (els.previewBox) els.previewBox.textContent = showPreview ? String(view.preview.reply || '') : '';
-      if (els.previewLabel) els.previewLabel.textContent = 'Dry-run message';
-    }
+    if (!els.panel || !els.modeChip) return;
+    setClass(els.modeChip, 'waar-chip ' + (view.paused ? 'waar-chip-off' : 'waar-chip-live'));
+    var contact = view.recipient ? (view.name || '+' + view.recipient) : 'none';
+    els.modeChip.textContent = (view.paused ? 'AI: OFF' : 'AI: ON') + ' · To: ' + contact;
   }
 
   function replaceOptions(select, options) {
@@ -1941,7 +1948,7 @@
   function openSubPanel() {
     if (!els.subPanel) return;
     // Inline display wins over the stylesheet rule, so the disclosure works
-    // in every state (OFF / DRY / LIVE) and even before pairing.
+    // in both states (AI OFF / AI ON) and even before pairing.
     els.subPanel.style.display = 'flex';
     state.subPanelOpen = true;
     if (readSecret()) fetchModels();
@@ -1997,21 +2004,7 @@
       '  border:1px solid rgba(255,255,255,.14); }',
       '.waar-chip-live { color:#9df3c6; background:rgba(47,211,155,.16);',
       '  border-color:rgba(47,211,155,.5); }',
-      '.waar-chip-dry { color:#d4e2f3; background:rgba(160,185,220,.14);',
-      '  border-color:rgba(160,185,220,.35); }',
       '.waar-chip-off { color:#94a7bf; background:rgba(255,255,255,.05); }',
-      '.waar-segment { display:flex; gap:4px; padding:3px; border-radius:12px;',
-      '  background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); }',
-      '.waar-mode { flex:1; border:1px solid transparent !important; border-radius:9px;',
-      '  padding:7px 6px; background:transparent !important; color:#a9bcd3 !important;',
-      '  font-size:11px; font-weight:700; letter-spacing:.03em;',
-      '  transition:background .16s ease, color .16s ease, box-shadow .16s ease; }',
-      '.waar-mode:hover { color:#ffffff !important; }',
-      '.waar-mode.waar-active.waar-dry { color:#ffffff !important;',
-      '  background:rgba(255,255,255,.15) !important; box-shadow:inset 0 1px 0 rgba(255,255,255,.12); }',
-      '.waar-mode.waar-active.waar-live { color:#ffffff !important;',
-      '  background:linear-gradient(135deg, #1f9d63, #31c98c) !important;',
-      '  box-shadow:0 5px 16px rgba(31,157,99,.42); }',
       '.waar-actions { display:flex; gap:8px; }',
       '.waar-actions .waar-pill { flex:1; }',
       '.waar-pill { border:1px solid rgba(255,255,255,.16) !important; border-radius:999px;',
@@ -2046,14 +2039,6 @@
       '  box-shadow:0 0 0 3px rgba(90,169,255,.25); }',
       '.waar-subpanel select:disabled { color:#8597ad; background:rgba(8,14,22,.6); cursor:not-allowed; }',
       '.waar-subclose { align-self:flex-end; padding:4px 12px; font-size:10px; }',
-      '.waar-preview { display:none; flex-direction:column; gap:5px; padding:9px 10px;',
-      '  border-radius:10px; background:rgba(47,128,255,.08);',
-      '  border:1px solid rgba(90,169,255,.28); }',
-      '.waar-preview-label { font-size:10px; font-weight:700; letter-spacing:.14em;',
-      '  text-transform:uppercase; color:#9dc8ff; }',
-      '.waar-preview-text { max-height:120px; overflow:auto; color:#eaf3ff;',
-      '  font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;',
-      '  white-space:pre-wrap; overflow-wrap:anywhere; }',
       '@media (prefers-reduced-motion: reduce) {',
       '  [data-waar-ui], [data-waar-ui] * { transition:none !important; animation:none !important; }',
       '}'
@@ -2105,36 +2090,8 @@
       chips.appendChild(node);
       return node;
     }
-    els.modeChip = chip('Mode: OFF');
-    els.recipientChip = chip('To: none');
-    els.pairingChip = chip('No secret');
-    els.modelChip = chip('Model: default');
+    els.modeChip = chip('AI: OFF · To: none');
     panel.appendChild(chips);
-
-    var previewWrap = document.createElement('div');
-    previewWrap.setAttribute('data-waar-ui', '');
-    setClass(previewWrap, 'waar-preview');
-    previewWrap.style.display = 'none'; // shown only while a DRY preview exists
-    var previewLabel = document.createElement('div');
-    previewLabel.setAttribute('data-waar-ui', '');
-    setClass(previewLabel, 'waar-preview-label');
-    previewLabel.textContent = 'Dry-run message';
-    var previewText = document.createElement('div');
-    previewText.setAttribute('data-waar-ui', '');
-    setClass(previewText, 'waar-preview-text');
-    previewWrap.appendChild(previewLabel);
-    previewWrap.appendChild(previewText);
-    panel.appendChild(previewWrap);
-    els.previewWrap = previewWrap;
-    els.previewLabel = previewLabel;
-    els.previewBox = previewText;
-
-    var segment = document.createElement('div');
-    segment.setAttribute('data-waar-ui', '');
-    setClass(segment, 'waar-segment');
-    els.dryButton = addButton(segment, 'DRY mode', 'dry', 'waar-mode waar-dry');
-    els.liveButton = addButton(segment, 'Live mode', 'live', 'waar-mode waar-live', LIVE_WARNING);
-    panel.appendChild(segment);
 
     var actions = document.createElement('div');
     actions.setAttribute('data-waar-ui', '');
@@ -2236,11 +2193,8 @@
     dom: browserDom,
     enable: enable,
     disable: disable,
-    goLive: goLive,
-    confirmLive: goLive, // legacy alias: live is now one deliberate step
-    requestLive: goLive,
-    setDryMode: setDryMode,
-    backToDryRun: backToDryRun,
+    ensureConversationId: ensureConversationId,
+    validConversationId: validConversationId,
     toggleEnabled: toggleEnabled,
     togglePause: togglePause,
     setAvailability: setAvailability,
