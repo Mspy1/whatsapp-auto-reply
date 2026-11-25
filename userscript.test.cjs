@@ -2970,6 +2970,50 @@ test('split: a late input event with our exact inserted text does not cancel the
   assert.equal(h.api.state.pending, null);
 });
 
+test('split: late exact input from part 1 during confirmation/gap does not cancel parts 2 and 3', () => {
+  const { h, timers } = armedSplitHarness(); // three parts
+  const events = [];
+  watchSplitSend(h, events);
+  completeParts(h.requests[0], ['Bir', 'İki', 'Üç']);
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir']);
+  assert.equal(gapTimers(timers).length, 1, 'waiting to confirm part 1 / insert part 2');
+
+  // A late Lexical input for part 1 is still our own text: it must not be
+  // classified as user typing and abort the remaining parts.
+  h.api.notifyComposerActivity('Bir');
+  assert.notEqual(h.api.state.pending, null, 'late part-1 input did not cancel');
+  assert.equal(h.api.state.lastCancelReason, '');
+  assert.equal(h.api.state.userTyping, false);
+
+  assert.equal(timers.fire(gapTimers(timers)[0]), true);
+  assert.deepEqual(events, ['insert:Bir', 'click:Bir', 'insert:İki', 'click:İki']);
+
+  // A late input for part 1 (or part 2) during the next gap is also ours.
+  h.api.notifyComposerActivity('Bir');
+  h.api.notifyComposerActivity('İki');
+  assert.notEqual(h.api.state.pending, null, 'late earlier-part input did not cancel');
+  assert.equal(h.api.state.lastCancelReason, '');
+  assert.equal(timers.fire(gapTimers(timers)[0]), true);
+  assert.deepEqual(events, [
+    'insert:Bir', 'click:Bir', 'insert:İki', 'click:İki', 'insert:Üç', 'click:Üç',
+  ]);
+  assert.equal(h.fixture.sendClicks, 3);
+  assert.equal(h.api.state.pending, null);
+
+  // A genuinely different composer text remains user intent and still cancels.
+  const other = armedSplitHarness();
+  const otherEvents = [];
+  watchSplitSend(other.h, otherEvents);
+  completeParts(other.h.requests[0], ['Bir', 'İki', 'Üç']);
+  other.h.fixture.composerText = 'ben yazıyorum';
+  other.h.api.notifyComposerActivity('ben yazıyorum');
+  assert.equal(other.h.api.state.pending, null, 'different text cancels the sequence');
+  assert.match(other.h.api.state.lastCancelReason, /user-typing/);
+  assert.equal(other.h.fixture.sendClicks, 1, 'parts 2 and 3 are not sent');
+  assert.deepEqual(otherEvents, ['insert:Bir', 'click:Bir']);
+  assert.equal(other.timers.ids().length, 0);
+});
+
 test('split: whitespace/newlines in parts are normalized before insertion', () => {
   const h = makeHarness();
   configure(h);

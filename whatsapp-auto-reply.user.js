@@ -1540,11 +1540,19 @@
   function notifyComposerActivity(value) {
     if (state.programmaticInsert) return;
     // An async Lexical commit can emit `input` AFTER programmaticInsert is
-    // cleared. Ignore only the exact text of our active pending draft; any
-    // other input is still real user typing and cancels immediately.
+    // cleared. Multi-part sequences keep every text we inserted until the
+    // sequence ends, so a late commit for part N cannot cancel parts N+1..3.
+    // Any other text is still real user typing and cancels immediately.
     var text = (typeof value === 'string') ? value.trim() : '';
-    var own = state.pending && state.pending.ownDraft;
-    if (own && (text === own || text === String(own) + String(own))) { render(); return; }
+    var ownTexts = state.pending && state.pending.ownDrafts;
+    if (ownTexts && text) {
+      for (var i = 0; i < ownTexts.length; i += 1) {
+        if (text === ownTexts[i] || text === String(ownTexts[i]) + String(ownTexts[i])) {
+          render();
+          return;
+        }
+      }
+    }
     state.userTyping = (typeof value === 'string') ? value.trim().length > 0 : !!value;
     if (state.userTyping && (state.pending || state.batch)) cancelPending('user-typing');
     else render();
@@ -1912,7 +1920,11 @@
       if (!pending || pending.token !== token) return;
       pending.sendLocked = false;
       pending.partIndex = index;
-      pending.ownDraft = part; // recorded BEFORE insertion for cancel/epoch cleanup
+      // Keep every inserted text for the whole sequence: late async `input`
+      // events from earlier parts must never look like user typing.
+      if (!pending.ownDrafts) pending.ownDrafts = [];
+      if (pending.ownDrafts.indexOf(part) === -1) pending.ownDrafts.push(part);
+      pending.ownDraft = part; // active draft, for exact cancel/epoch cleanup
       pending.draftEditable = editable;
       if (api.dom.setElementText(editable, part) === false) throw new AbortSend('draft-insertion-failed');
       waitForDraftText(token, editable, part, function () {
