@@ -2546,7 +2546,7 @@
 
   // Single-part sends finish immediately (legacy behaviour) but still get a
   // bounded post-click check: an unconsumed exact draft is cleared and reported.
-  function monitorSentDraft(token, editable, reply) {
+  function monitorSentDraft(token, editable, reply, isTest) {
     var deadline = Date.now() + SEND_CONFIRM_TIMEOUT_MS; // local, never shared with confirmSend
     var timer = null;
     function attempt() {
@@ -2558,6 +2558,13 @@
       if (Date.now() >= deadline) {
         var cleared = clearOwnDraftSmart(editable, reply);
         state.lastError = 'send-not-confirmed';
+        // afterPartSent() publishes the self-test success optimistically. Rewrite
+        // it to the mapped failure when the final click was never confirmed, so
+        // the panel cannot show "failed ... | Test message sent". A newer self-
+        // test owns a different epoch; a cancellation already set its own status.
+        if (isTest && token === state.epoch && state.testStatus === 'Test message sent') {
+          state.testStatus = 'Test message failed: ' + reasonText('send-not-confirmed');
+        }
         render();
         // finishPending() already ran and its pump was blocked by this draft.
         // Once our exact draft is gone, give the queued message its turn. The
@@ -2577,8 +2584,9 @@
     pending.draftEditable = null;
     if (index + 1 >= parts.length) {
       // Single/final part: the click can be swallowed by React. Monitor the
-      // exact draft after pending is cleared and report send-not-confirmed.
-      monitorSentDraft(token, editable, reply);
+      // exact draft after pending is cleared; monitorSentDraft() turns an
+      // optimistic self-test success into a mapped failure if it was swallowed.
+      monitorSentDraft(token, editable, reply, !!state.testRowId);
       removeTestRow('Test message sent');
       finishPending('');
       return;
@@ -3356,7 +3364,13 @@
       return;
     }
     // The restore badge lives outside the panel: its keys are never navigation.
-    if (isRestoreBadgeTarget(target)) return;
+    // F8/F9/E are global controls (minimize is visual only) and must stay live
+    // in the normal minimized state where the badge holds focus. Everything
+    // else stays badge-native: Space/Enter activate it above, arrows are not
+    // navigation intent.
+    var badgeTarget = isRestoreBadgeTarget(target);
+    if (badgeTarget && event.key !== 'F8' && event.key !== 'F9' &&
+        event.key !== 'e' && event.key !== 'E') return;
     // Escape is panel-owned even when focus sits in one of our form fields, and
     // even on every auto-repeat of a held key. WhatsApp listens for Escape at
     // the window: if only the first press were consumed, a held Escape would
@@ -3411,12 +3425,15 @@
       if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
       if (els.enableButton && els.enableButton.focus) els.enableButton.focus();
-    } else if ((event.key === 'e' || event.key === 'E') && inPanel(target)) {
+    } else if ((event.key === 'e' || event.key === 'E') && (inPanel(target) || badgeTarget)) {
       // Same modifier discipline as F8/F9: a shortcut with a modifier belongs
-      // to the browser, and a focused control consumes plain E itself.
+      // to the browser, and a focused control consumes plain E itself. The
+      // restore badge is the one out-of-panel target allowed to arm: it has no
+      // native E meaning, while other buttons/fields keep consuming plain E.
       if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       var eTag = String((target && (target.tag || target.tagName)) || '').toUpperCase();
-      if (eTag === 'BUTTON' || eTag === 'SELECT' || eTag === 'INPUT' || eTag === 'TEXTAREA') return;
+      if (!badgeTarget && (eTag === 'BUTTON' || eTag === 'SELECT' ||
+          eTag === 'INPUT' || eTag === 'TEXTAREA')) return;
       event.preventDefault();
       enable();
     } else if (NAV_KEYS.indexOf(event.key) !== -1 && !inPanel(target) && !isEditableTarget(event)) {

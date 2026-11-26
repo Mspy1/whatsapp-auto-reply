@@ -794,19 +794,28 @@ export function seedTurns(messages) {
 // Responses API SSE parsing (bounded, requires response.completed)
 // ---------------------------------------------------------------------------
 /**
- * A generation can end in the middle of SPLIT_MARKER — either because the
- * provider cut it mid-token or because the reply cap sliced through it. Such
- * a trailing proper prefix (e.g. `[[SPL`) is meaningless on its own and would
- * leak a literal marker fragment into the reply and splitReply's parts, so
- * drop it. A complete marker is valid and is left intact.
+ * Only a partial SPLIT_MARKER that the reply CAP sliced through is meaningless:
+ * the cap cut the generation mid-marker and would otherwise leak a literal
+ * fragment (e.g. `[[SPL`) into the reply and splitReply's parts. An UNTRUNCATED
+ * reply that merely ends in `[` / `[[` / `[[S` … is legitimate text and must be
+ * preserved verbatim, and a complete marker is always left intact.
+ *
+ * `capped` is the code-point slice of `full` to maxReplyChars. The cut landed
+ * inside the marker only when the capped tail is a proper prefix of the marker
+ * AND the original text continues with the marker's remainder right after the
+ * cut point — so a coincidental prefix in ordinary text is never stripped.
  */
-function stripTrailingPartialSplitMarker(value) {
-  const chars = Array.from(value);
-  if (!chars.length || value.endsWith(SPLIT_MARKER)) return value;
+function stripTrailingPartialSplitMarker(capped, full) {
+  const value = capped.join('');
+  if (!capped.length || !full || full.length <= capped.length) return value; // not capped
+  if (value.endsWith(SPLIT_MARKER)) return value; // complete marker stays intact
   for (let n = SPLIT_MARKER.length - 1; n >= 1; n -= 1) {
-    if (chars.length < n) continue;
-    const tail = chars.slice(chars.length - n).join('');
-    if (SPLIT_MARKER.startsWith(tail)) return chars.slice(0, chars.length - n).join('');
+    if (capped.length < n) continue;
+    const tail = capped.slice(capped.length - n).join('');
+    if (!SPLIT_MARKER.startsWith(tail)) continue;
+    const continuation = SPLIT_MARKER.slice(n);
+    const afterCut = full.slice(capped.length, capped.length + continuation.length).join('');
+    if (continuation.startsWith(afterCut)) return capped.slice(0, capped.length - n).join('');
   }
   return value;
 }
@@ -866,8 +875,9 @@ export async function parseResponsesStream(body, { limits = LIMITS, signal } = {
   if (!completed) throw new CompanionError('inference_failed');
   // Cap by Unicode code points so the limit agrees with splitReply, the
   // request validators and the userscript (which all use Array.from).
-  const capped = Array.from(text).slice(0, limits.maxReplyChars).join('');
-  return stripTrailingPartialSplitMarker(capped);
+  const chars = Array.from(text);
+  const capped = chars.slice(0, limits.maxReplyChars);
+  return stripTrailingPartialSplitMarker(capped, chars);
 }
 
 // ---------------------------------------------------------------------------
@@ -1473,6 +1483,13 @@ export function createCompanion(options = {}) {
   // In-flight refreshes are coalesced per provider so concurrent callers cannot
   // double-spend a single-use rotating refresh token.
   const refreshPromises = new Map();
+  // signOut() invalidates in-flight refreshes and blocks new ones. A refresh
+  // that spent a rotating token while signOut deleted the credential must never
+  // write the rotated grant back (resurrecting a connected connection) or hand
+  // that token to a caller. The generation also detects a concurrent sign-in
+  // replacing the grant while the network call was in flight.
+  let signingOut = false;
+  let credentialGeneration = 0;
   // Cache per provider successful catalogs only. A failed fetch is NOT cached:
   // the next request retries, so a recovered catalog restores effort support.
   const catalogCache = new Map();
@@ -1543,6 +1560,8 @@ export function createCompanion(options = {}) {
    * rotating token.
    */
   async function performRefresh(providerId, client) {
+    if (signingOut) throw new CompanionError('not_connected');
+    const generation = credentialGeneration;
     const conn = await readConnection(providerId);
     if (!conn || !conn.accessToken || !conn.clientId) throw new CompanionError('not_connected');
     if (!hasSharingScopes(conn.scopes)) throw new CompanionError('sharing_not_enabled');
@@ -1554,6 +1573,19 @@ export function createCompanion(options = {}) {
       refreshToken: conn.refreshToken,
       previousScopes: conn.scopes ?? [],
     });
+
+    // The network call may have raced a signOut (which deletes the credential)
+    // or a new sign-in (which replaces the grant). Re-read the stored connection
+    // immediately before EVERY write and bail out with not_connected if it was
+    // removed or is no longer connected. Checking both before and after the
+    // async read closes the window where signOut flips the flag mid-read.
+    const assertWritable = async () => {
+      if (signingOut || credentialGeneration !== generation) throw new CompanionError('not_connected');
+      const current = await readConnectionRaw(providerId);
+      if (signingOut || credentialGeneration !== generation) throw new CompanionError('not_connected');
+      if (!current || current.status !== 'connected') throw new CompanionError('not_connected');
+    };
+
     // Refresh tokens rotate on use. Persist the rotated grant BEFORE validating
     // it: a scope downgrade or identity mismatch must not strand the user by
     // discarding the token the provider has already spent and replaced. The
@@ -1567,6 +1599,7 @@ export function createCompanion(options = {}) {
       scopes: rotated.scopes,
       savedAt: new Date(nowMs()).toISOString(),
     };
+    await assertWritable();
     await storage.set(connectionFileFor(providerId), next);
 
     // A refresh that drops either plan-usage scope must not enable inference.
@@ -1579,6 +1612,7 @@ export function createCompanion(options = {}) {
       // but the record is marked non-connected: readConnection() then refuses it
       // on every later access instead of silently skipping verification.
       const quarantine = async () => {
+        await assertWritable();
         await storage.set(connectionFileFor(providerId), { ...next, status: 'requires_reauth' });
         throw new CompanionError('not_connected');
       };
@@ -1594,6 +1628,7 @@ export function createCompanion(options = {}) {
         idToken: rotated.idToken,
         ...(identity.email ? { email: identity.email } : {}),
       };
+      await assertWritable();
       await storage.set(connectionFileFor(providerId), enriched);
       return { conn: enriched, token: enriched.accessToken };
     }
@@ -1601,6 +1636,7 @@ export function createCompanion(options = {}) {
   }
 
   async function getAccessToken(providerId = defaultProviderId) {
+    if (signingOut) throw new CompanionError('not_connected');
     const client = clientFor(providerId);
     const conn = await readConnection(providerId);
     if (!conn || !conn.accessToken || !conn.clientId) throw new CompanionError('not_connected');
@@ -2101,31 +2137,46 @@ export function createCompanion(options = {}) {
   }
 
   async function signOut() {
-    let hadRemoteSession = false;
-    let remoteRevoked = true;
-    // Every registered provider gets its own credential file. A quarantined
-    // grant still holds a live refresh token at the provider, so it must be
-    // revoked just like a connected one instead of being silently orphaned.
-    for (const id of providerIds) {
-      const conn = await readConnectionRaw(id);
-      const revocable = (conn?.status === 'connected' || conn?.status === 'requires_reauth') &&
-        typeof conn.refreshToken === 'string' && !!conn.refreshToken &&
-        typeof conn.clientId === 'string' && !!conn.clientId;
-      if (revocable) {
-        hadRemoteSession = true;
-        try {
-          if (await clientFor(id).revoke({ refreshToken: conn.refreshToken, clientId: conn.clientId }) !== true) {
+    // Invalidate every in-flight refresh before touching disk. Each refresh
+    // snapshots the generation, so this bump plus the flag makes it skip all of
+    // its pending writes and reject its caller instead of returning a token.
+    signingOut = true;
+    credentialGeneration += 1;
+    try {
+      // Coalesce: a refresh that already spent the rotating token must settle
+      // BEFORE deletion, otherwise its write could land after the files are
+      // gone and resurrect a connected connection.json. performRefresh's guard
+      // makes each of these settle with not_connected and no write.
+      await Promise.allSettled([...refreshPromises.values()]);
+
+      let hadRemoteSession = false;
+      let remoteRevoked = true;
+      // Every registered provider gets its own credential file. A quarantined
+      // grant still holds a live refresh token at the provider, so it must be
+      // revoked just like a connected one instead of being silently orphaned.
+      for (const id of providerIds) {
+        const conn = await readConnectionRaw(id);
+        const revocable = (conn?.status === 'connected' || conn?.status === 'requires_reauth') &&
+          typeof conn.refreshToken === 'string' && !!conn.refreshToken &&
+          typeof conn.clientId === 'string' && !!conn.clientId;
+        if (revocable) {
+          hadRemoteSession = true;
+          try {
+            if (await clientFor(id).revoke({ refreshToken: conn.refreshToken, clientId: conn.clientId }) !== true) {
+              remoteRevoked = false;
+            }
+          } catch {
+            // Local removal always proceeds; the CLI reports what was confirmed.
             remoteRevoked = false;
           }
-        } catch {
-          // Local removal always proceeds; the CLI reports what was confirmed.
-          remoteRevoked = false;
         }
+        await storage.delete(connectionFileFor(id));
       }
-      await storage.delete(connectionFileFor(id));
+      await storage.delete(REGISTRATION_FILE);
+      return { remoteRevoked: hadRemoteSession && remoteRevoked, hadRemoteSession };
+    } finally {
+      signingOut = false;
     }
-    await storage.delete(REGISTRATION_FILE);
-    return { remoteRevoked: hadRemoteSession && remoteRevoked, hadRemoteSession };
   }
 
   return {

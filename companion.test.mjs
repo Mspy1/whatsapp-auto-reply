@@ -2751,6 +2751,43 @@ describe('companion hardening (task 5)', () => {
     } finally { await companion.stop(); }
   });
 
+  test('hunt6-fix: signOut invalidates an in-flight refresh so no credential is recreated', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000;
+    await storage.set('connection.json', conn);
+
+    // Delay the token rotation until signOut is in flight, then let it finish.
+    // The stale refresh must neither write the rotated grant back to disk nor
+    // hand a valid token to the already-rejected caller.
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const provider = fakeProvider({
+      async refreshToken() {
+        markStarted();
+        await gate;
+        return { accessToken: 'at2', refreshToken: 'rt2', expiresAt: Date.now() + 3600_000, scopes: SCOPES.split(' ') };
+      },
+      async revoke() { return true; },
+    });
+    const companion = createCompanion({ port: 0, pairingSecret: HARD_SECRET, storage, provider, log: () => {} });
+    try {
+      await companion.start();
+      const post = raw(companion.address().port, {
+        headers: authHeader(HARD_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      await started; // the rotating refresh is now in flight
+      const signout = companion.signOut();
+      release();
+      const [res, out] = await Promise.all([post, signout]);
+      assert.equal(res.status, 503, 'in-flight refresh must not return a valid token after sign-out');
+      assert.deepEqual(out, { remoteRevoked: true, hadRemoteSession: true });
+      assert.equal(await storage.get('connection.json'), null, 'no credential file remains after sign-out');
+    } finally { await companion.stop(); }
+  });
+
   // Round 1 regression: an identity failure must be durable, not just block the
   // triggering request. The rotated grant stays stored for re-auth but must be
   // marked non-connected so a later access cannot skip verification.
@@ -3451,15 +3488,20 @@ describe('hunt5-fix: parseResponsesStream code-point cap + partial marker', () =
     assert.equal(Array.from(out).length, 1500);
   });
 
-  test('hunt5-fix 2: a stream ending in a literal partial marker leaks no fragment', async () => {
-    for (const partial of ['[', '[[', '[[S', '[[SP', '[[SPL', '[[SPLI', '[[SPLIT', '[[SPLIT]']) {
+  test('hunt6-fix 2: an untruncated reply ending in a partial marker is preserved', async () => {
+    // hunt5 stripped ANY trailing proper prefix of [[SPLIT]], which corrupted
+    // legitimate replies such as "I will check [" that were never capped. Only
+    // a partial marker created by the CAP may be removed.
+    for (const text of [
+      'I will check [', 'I will check [[', 'I will check [[S', 'I will check [[SP',
+      'I will check [[SPL', 'I will check [[SPLI', 'I will check [[SPLIT', 'I will check [[SPLIT]',
+    ]) {
       const res = sseResponse([
-        { type: 'response.output_text.delta', delta: `hello ${partial}` },
+        { type: 'response.output_text.delta', delta: text },
         { type: 'response.completed' },
       ]);
       const out = await parseResponsesStream(res.body, { limits: LIMITS });
-      assert.ok(!out.includes(partial), `partial ${JSON.stringify(partial)} leaked into ${JSON.stringify(out)}`);
-      assert.equal(out.trim(), 'hello', `partial ${JSON.stringify(partial)} left residue`);
+      assert.equal(out, text, `untruncated reply ${JSON.stringify(text)} was altered`);
     }
   });
 

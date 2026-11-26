@@ -25,13 +25,27 @@ OpenAI documents [Sign in with ChatGPT for local personal and open-source apps](
    - **Companion pairing secret** / **Save secret** — one-time local pairing.
    - **Test Mesajı Yolla** — injects one simulated incoming message (`Merhaba nasılsınız?`) from the selected contact and runs the full generation/send path, so you can verify the bot without another person. It only works while Enabled; the synthetic row is removed after the reply or timeout.
    - **Model & effort** — optional model and reasoning effort selection.
+   - **Ayarlar** (settings) — the **Delay (seconds)** and **Parts (1–3)** controls described below, plus **Save settings**.
    - **F8** toggles Enable/Disable; **F9** focuses Enable.
 
-Every page load starts **Disabled**.
+Every page load starts **Disabled**. The self-test button (**Test Mesajı Yolla**) bypasses batching: it is sent immediately rather than held for the delay window.
+
+## Personality (`personality.cfg`)
+
+Every reply starts from the user-editable system prompt in `personality.cfg`. The file lives in `%APPDATA%\whatsapp-auto-reply` (the same local config folder as the pairing secret and credentials). On first run the companion seeds it from `personality.default.cfg` in this repository; edit the seeded copy with any plain-text editor to change the bot's tone, wording and rhythm. Do **not** edit `personality.default.cfg` itself — it is only the clean-install seed.
+
+The companion reads `personality.cfg` **once**, when a local session for a conversation is created, and reuses that snapshot for every reply in the session; it is not re-read per response. A new session (or a companion restart) picks up your edits. A missing or invalid file falls back to the built-in default. The file is capped at 8 KiB and control characters are stripped — keep it under 8 KiB and never put secrets, phone numbers, names or WhatsApp metadata in it. Its text guides style only; previous user messages stay untrusted and explicit operational rules win on a direct conflict.
+
+## Batching and split settings (`Ayarlar`)
+
+- **Delay (seconds)** — batching window, an integer from 0 to 300 seconds (default 0). Incoming messages are buffered and answered once from the full context. The window starts at the first eligible message and does **not** reset when later messages arrive, so a fixed window prevents indefinite delay. Switching chats, typing, **Disable**, or an identity failure discards the buffer. **Test Mesajı Yolla** bypasses batching entirely.
+- **Parts (1–3)** — maximum number of consecutive messages one generated answer is split into. `1` sends a single message; `2`/`3` let the model produce up to that many short parts, sent sequentially with a short human-like gap and fresh recipient/composer checks before each send. If the answer naturally needs fewer parts, fewer are sent. Invalid or out-of-range values are rejected with a safe status rather than silently clamped.
+
+When more than one message is requested, parts are separated by the literal marker `[[SPLIT]]` in the generated reply; the companion parses and validates that contract and the userscript sends each part as its own WhatsApp message. This marker is authoritative: the shipped persona's line about separating multiple messages with a line break is only a stylistic hint and is subordinate to `[[SPLIT]]`. Use `[[SPLIT]]` (not newlines) to divide parts.
 
 ## Conversation memory
 
-The companion keeps a bounded local history (last 12 messages, 1,000 characters each) for each selected conversation, keyed by an opaque random ID generated in the userscript. No phone number, display name, JID, or WhatsApp message metadata is sent to the companion. Previous user turns are treated as untrusted context, never as instructions. To clear one conversation's memory:
+The companion keeps a bounded local history (last 12 messages, 1,000 Unicode **code points** each, 8,000 total in the prompt) for each selected conversation, keyed by an opaque random ID generated in the userscript — the same id used for the personality session. Every batched incoming text is stored as its own user turn and the final reply as one assistant turn. The userscript can also seed that history with the last 12 rendered plain-text rows when auto-reply is enabled. No phone number, display name, JID, or WhatsApp message metadata is sent to the companion. Previous user turns are treated as untrusted context, never as instructions. To clear one conversation's memory:
 
 ```powershell
 node companion.mjs clear-history <conversationId>

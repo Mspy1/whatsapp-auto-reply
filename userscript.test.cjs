@@ -3268,6 +3268,81 @@ test('split: Test Mesajı Yolla uses the same split sender and is removed after 
   assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /Test message sent/);
 });
 
+// hunt6: the terminal self-test status must follow delivery confirmation.
+function hunt6SplitSelfTestHarness(timers) {
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.splitCount', 2]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  trustedClick(testButton(h));
+  const inserted = [];
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    inserted.push(text);
+    h.makeSendControl();
+    return originalSet(el, text);
+  };
+  return { h, inserted };
+}
+function hunt6SelfTestStatus(h) {
+  return h.body.querySelectorAll('.waar-status')[0].textContent;
+}
+
+test('hunt6 2a: swallowed final Send click ends a split self-test in failure, never success', () => {
+  const timers = makeFakeTimers();
+  const { h, inserted } = hunt6SplitSelfTestHarness(timers);
+  let clicks = 0;
+  h.api.dom.clickElement = (el) => {
+    clicks += 1;
+    if (clicks !== 1) return; // the final Send click is swallowed by the page
+    el.click();
+    h.composer.textContent = '';
+    h.footer.querySelectorAll('button').forEach((b) => h.footer.removeChild(b));
+  };
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  assert.deepEqual(inserted, ['Bir']);
+  assert.equal(gapTimers(timers).length, 1);
+
+  timers.fire(gapTimers(timers)[0]);
+  assert.deepEqual(inserted, ['Bir', 'İki']);
+  assert.equal(clicks, 2, 'the swallowed final click really happened');
+  assert.equal(h.api.state.pending, null);
+  assert.equal(h.api.state.lastError, '', 'no failure until the confirmation deadline');
+
+  let nowMs = Date.now() + 2000;
+  const RealDate = Date;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i += 1) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.composer.textContent, '', 'the unconfirmed final draft is cleared');
+  assert.match(h.api.state.lastError, /send-not-confirmed/);
+  assert.match(hunt6SelfTestStatus(h), /Test message failed/);
+  assert.match(hunt6SelfTestStatus(h), /not confirmed/i, 'terminal status maps send-not-confirmed');
+  assert.doesNotMatch(hunt6SelfTestStatus(h), /Test message sent/, 'no contradictory success remains');
+});
+
+test('hunt6 2b: a confirmed split self-test still reports success', () => {
+  const timers = makeFakeTimers();
+  const { h, inserted } = hunt6SplitSelfTestHarness(timers);
+  h.api.dom.clickElement = (el) => {
+    el.click();
+    h.composer.textContent = '';
+    h.footer.querySelectorAll('button').forEach((b) => h.footer.removeChild(b));
+  };
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  timers.fire(gapTimers(timers)[0]);
+  assert.deepEqual(inserted, ['Bir', 'İki']);
+  assert.equal(h.api.state.pending, null);
+  assert.match(hunt6SelfTestStatus(h), /Test message sent/);
+});
+
 test('split: self-test does nothing while disabled, batching, typing or drafting', () => {
   const blocked = makeBrowserHarness({
     timers: makeFakeTimers(), header: 'Ali Veli',
@@ -3600,6 +3675,67 @@ test('settings: held Enter/Space activate disclosures and badge once; F8/F9 igno
   assert.equal(enableButton.focused, false, 'F9 chord is ignored');
   h.api.deliverKey(keyFor('F9', null));
   assert.equal(enableButton.focused, true, 'plain F9 still focuses Enable');
+});
+
+// hunt6: minimize is visual only, so a focused restore badge must not eat the
+// global F8/F9/E controls. Badge-native activation and navigation suppression
+// stay exactly as they were.
+test('hunt6 1: F8/F9/E stay live on the focused restore badge; badge Space/Enter still restores', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const badge = badgeButton(h);
+  const enableButton = panelButton(h, 'Enable for this contact');
+  const badgeKey = (k, extra = {}) => ({
+    key: k, target: badge, repeat: false, isTrusted: true,
+    preventDefault() { this.prevented = true; }, ...extra
+  });
+
+  h.api.minimizePanel();
+  assert.equal(h.api.state.minimized, true);
+  assert.equal(badge.focused, true, 'minimize focuses the badge');
+  const reasonBefore = h.api.state.lastCancelReason;
+
+  h.api.deliverKey(badgeKey('ArrowDown'));
+  assert.equal(h.api.state.lastCancelReason, reasonBefore, 'badge arrows never trigger navigation intent');
+
+  h.api.deliverKey(badgeKey('F8'));
+  assert.equal(h.api.state.paused, false, 'F8 arms while minimized');
+  h.api.deliverKey(badgeKey('F8'));
+  assert.equal(h.api.state.paused, true, 'F8 disarms while minimized');
+  h.api.deliverKey(badgeKey('F8', { ctrlKey: true }));
+  assert.equal(h.api.state.paused, true, 'F8 chord is still ignored on the badge');
+  h.api.deliverKey(badgeKey('F8'));
+  assert.equal(h.api.state.paused, false);
+
+  let event = badgeKey('F9');
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true);
+  assert.equal(enableButton.focused, true, 'F9 focuses Enable while the badge is focused');
+  enableButton.focused = false;
+  h.api.deliverKey(badgeKey('F9', { shiftKey: true }));
+  assert.equal(enableButton.focused, false, 'F9 chord is still ignored on the badge');
+
+  h.api.disable();
+  h.api.deliverKey(badgeKey('e', { altKey: true }));
+  assert.equal(h.api.state.paused, true, 'E chord is still ignored on the badge');
+  h.api.deliverKey(badgeKey('E'));
+  assert.equal(h.api.state.paused, false, 'plain E arms while minimized');
+
+  h.api.minimizePanel();
+  event = badgeKey(' ', { repeat: true });
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true, 'held Space is still consumed on the badge');
+  assert.equal(h.api.state.minimized, true, 'held Space cannot restore twice');
+  event = badgeKey(' ');
+  h.api.deliverKey(event);
+  assert.equal(h.api.state.minimized, false, 'Space still restores');
+
+  h.api.minimizePanel();
+  event = badgeKey('Enter');
+  h.api.deliverKey(event);
+  assert.equal(h.api.state.minimized, false, 'Enter still restores');
+  assert.equal(panel.style.display, '', 'the panel is visible again');
 });
 
 test('settings: a refreshed catalog with a changed provider or effort list clears stale selection (browser DOM)', () => {
