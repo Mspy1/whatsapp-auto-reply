@@ -5449,3 +5449,247 @@ test('hunt4 3c: different user text always cancels, including during the grace w
   assert.match(grace.api.state.lastCancelReason, /user-typing/);
   assert.equal(grace.api.state.pending, null);
 });
+
+// ---------------------------------------------------------------------------
+// hunt5: four userscript findings (TDD red first)
+// ---------------------------------------------------------------------------
+
+function hunt5Key(key, target, repeat) {
+  return {
+    key, target, repeat, isTrusted: true,
+    preventDefault() { this.prevented = true; },
+    stopImmediatePropagation() { this.stopped = true; }
+  };
+}
+
+test('hunt5 1: first panel Escape keeps focus in-panel; held Escape on <body> is consumed within grace', () => {
+  const h = makeBrowserHarness({ gmValues: [['waar.pairingSecret', 'pair-secret-123']] });
+  let now = 100000;
+  h.sandbox.Date = { now: () => now };
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const secretInput = panel.querySelectorAll('input')[0];
+  assert.ok(secretInput, 'the secret field exists');
+  const disclosures = panel.querySelectorAll('button').filter((b) =>
+    ['Model & effort', 'Ayarlar', 'Log'].includes(b.textContent));
+  assert.equal(disclosures.length, 3, 'three stable in-panel disclosure buttons exist');
+
+  const first = hunt5Key('Escape', secretInput, false);
+  h.api.deliverKey(first);
+  assert.equal(first.prevented, true, 'the first panel Escape is consumed');
+  assert.equal(first.stopped, true, 'the first panel Escape cannot reach WhatsApp');
+  assert.ok(disclosures.some((b) => b.focused === true),
+    'focus is restored to a stable in-panel disclosure, never blurred to <body>');
+
+  // Auto-repeats arrive on <body> once the previously focused node was hidden.
+  const repeat1 = hunt5Key('Escape', h.body, true);
+  h.api.deliverKey(repeat1);
+  assert.equal(repeat1.prevented, true, 'a held Escape repeat on <body> is prevented');
+  assert.equal(repeat1.stopped, true, 'a held Escape repeat on <body> cannot reach WhatsApp');
+  const repeat2 = hunt5Key('Escape', h.body, true);
+  h.api.deliverKey(repeat2);
+  assert.equal(repeat2.prevented, true, 'every repeat inside the grace window is consumed');
+
+  // A deliberate fresh press well after the grace window still closes the chat.
+  now += 2000;
+  const deliberate = hunt5Key('Escape', h.body, false);
+  h.api.deliverKey(deliberate);
+  assert.notEqual(deliberate.prevented, true, 'a later deliberate Escape is not consumed');
+  assert.notEqual(deliberate.stopped, true, 'WhatsApp still sees a fresh Escape after the grace');
+});
+
+test('hunt5 2a: a self-test 401 ends in a terminal failed status, never stranded running', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.ok(h.api.sendTestMessage());
+  assert.match(h.api.state.testStatus, /running/i);
+  h.requests[0].onload({ status: 401, responseText: '{"error":"unauthorized"}' });
+  assert.equal(h.api.state.testRowId, '', 'the synthetic row is removed');
+  assert.doesNotMatch(h.api.state.testStatus, /running/i, 'the status is terminal');
+  assert.match(h.api.state.testStatus, /failed/i);
+  assert.match(h.api.state.testStatus, /pairing secret/i, 'the mapped reason is included');
+  assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /Test message failed/);
+});
+
+test('hunt5 2b: a self-test companion timeout ends in a terminal failed status', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  h.api.enable();
+  assert.ok(h.api.sendTestMessage());
+  assert.equal(h.requests.length, 1);
+  h.requests[0].ontimeout();
+  assert.equal(h.api.state.testRowId, '');
+  assert.doesNotMatch(h.api.state.testStatus, /running/i);
+  assert.match(h.api.state.testStatus, /failed/i);
+  assert.match(h.api.state.testStatus, /did not answer in time/i);
+  assert.match(h.body.querySelectorAll('.waar-status')[0].textContent, /Test message failed/);
+});
+
+test('hunt5 2c: a self-test with empty reply parts ends in a terminal failed status', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  h.api.enable();
+  assert.ok(h.api.sendTestMessage());
+  h.requests[0].onload({ status: 200, responseText: JSON.stringify({ reply: '', parts: [] }) });
+  assert.equal(h.api.state.testRowId, '');
+  assert.doesNotMatch(h.api.state.testStatus, /running/i);
+  assert.match(h.api.state.testStatus, /failed/i);
+  assert.match(h.api.state.testStatus, /no usable reply/i);
+
+  // Cancellation and success keep their own terminal statuses.
+  const cancel = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(cancel);
+  cancel.api.enable();
+  cancel.api.sendTestMessage();
+  cancel.api.cancelPending('disabled');
+  assert.match(cancel.api.state.testStatus, /cancelled/i, 'cancel keeps its own status');
+  assert.doesNotMatch(cancel.api.state.testStatus, /failed/i);
+});
+
+test('hunt5 3: an anchor-gap forwarded row with a fresh stamp is never enqueued; normal text still replies', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  // Virtualization dropped the whole anchored tail, so the gap branch runs.
+  // Every system stamp category must be excluded by eligibleFresh(), exactly
+  // as it is by freshSkipReason(): forwarded, group and contact-rename rows.
+  for (const [suffix, sender] of [
+    ['FWD1', 'Forwarded'], ['GRP1', 'Group info'], ['REN1', 'Contact info']
+  ]) {
+    const stamped = makeRow(h.jid, `false_${h.jid}_${suffix}`, 'sistem mesajı', {
+      timeISO: isoAgo(60000)
+    });
+    stamped.senderLabel = sender;
+    stamped.directionClass = 'message-in';
+    h.fixture.rows = [stamped];
+    h.api.scan();
+    // markAndRebaseline() records every id as history in the gap path; the
+    // meaningful signal is that no generation was started for the system row.
+    assert.equal(h.api.state.gapSeen.has(stamped.id), false, `${sender} row is not enqueued`);
+    assert.equal(h.requests.length, 0, `the gap never replies to a ${sender}/system row`);
+  }
+
+  // A normal fresh row in the same gap path still produces exactly one reply.
+  h.fixture.rows = [freshRow(h.jid, `false_${h.jid}_GOOD1`, 'yeni mesaj')];
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'normal fresh text still replies');
+  assert.equal(payloadOf(h).message, 'yeni mesaj');
+});
+
+test('hunt5 4: held Enter on an ordinary panel button activates once; text inputs stay usable', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  h.api.enable();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const enableButton = panelButton(h, 'Enable for this contact');
+  const testButtonEl = panelButton(h, 'Test Mesajı Yolla');
+  assert.ok(enableButton && testButtonEl);
+
+  let activations = 0;
+  for (const button of [enableButton, testButtonEl]) {
+    button.addEventListener('click', (e) => {
+      if (e && e.isTrusted === true) activations += 1;
+    });
+  }
+  // Simulate native keyboard activation: a keydown only produces a click when
+  // the script did not consume it with preventDefault().
+  function press(button, repeat) {
+    const event = hunt5Key('Enter', button, repeat);
+    h.api.deliverKey(event);
+    if (!event.prevented) button.dispatchEvent({ type: 'click', isTrusted: true, repeat });
+  }
+  press(enableButton, false);
+  assert.equal(activations, 1, 'the first Enter activates the button');
+  for (let i = 0; i < 4; i += 1) {
+    const before = activations;
+    const repeatEvent = hunt5Key('Enter', enableButton, true);
+    h.api.deliverKey(repeatEvent);
+    assert.equal(repeatEvent.prevented, true, 'held Enter on Enable is prevented');
+    assert.equal(repeatEvent.stopped, true, 'held Enter cannot reach WhatsApp');
+    if (!repeatEvent.prevented) enableButton.dispatchEvent({ type: 'click', isTrusted: true });
+    assert.equal(activations, before, 'no extra activation from a repeat');
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const before = activations;
+    const repeatEvent = hunt5Key('Enter', testButtonEl, true);
+    h.api.deliverKey(repeatEvent);
+    assert.equal(repeatEvent.prevented, true, 'held Enter on Test is prevented');
+    if (!repeatEvent.prevented) testButtonEl.dispatchEvent({ type: 'click', isTrusted: true });
+    assert.equal(activations, before, 'no extra activation from a repeat');
+  }
+  assert.equal(activations, 1, 'exactly one activation across the whole held key');
+
+  // Repeats in a text field are not button activations and stay unconsumed.
+  const secretInput = panel.querySelectorAll('input')[0];
+  const inField = hunt5Key('Enter', secretInput, true);
+  h.api.deliverKey(inField);
+  assert.notEqual(inField.prevented, true, 'text input repeats are not swallowed');
+});
+
+test('hunt5 5a: a late exact doubled own-text commit inside grace keeps the queue alive', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_DB1`, 'selam'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_DB2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.api.state.queue.length, 1, 'a follow-up is queued');
+
+  const originalClick = h.api.dom.clickElement;
+  let clicks = 0;
+  h.api.dom.clickElement = (el) => {
+    clicks += 1;
+    if (clicks === 1) originalClick(el); // part 1 confirmed; final part swallowed
+  };
+  completeParts(h.requests[0], ['Tamam', 'İki']);
+  const gap = timers.ids().find((id) => timers.delayOf(id) >= GAP_MIN && timers.delayOf(id) <= GAP_MAX);
+  assert.ok(gap, 'the inter-part gap timer exists');
+  assert.equal(timers.fire(gap), true);
+  assert.equal(h.fixture.composerText, 'İki', 'the swallowed final click left our exact draft');
+  assert.equal(h.api.state.pending, null, 'finishPending ran');
+
+  // Lexical double-commit: the exact same part appears twice in the composer.
+  h.fixture.composerText = 'İkiİki';
+  h.api.notifyComposerActivity('İkiİki');
+  assert.equal(h.api.state.userTyping, false, 'an exact doubled own commit is not user typing');
+  assert.equal(h.api.state.lastCancelReason, '', 'the follow-up was not cancelled');
+
+  const RealDate = Date;
+  const nowMs = RealDate.now() + 2000;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i += 1) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.fixture.composerText, '', 'the doubled own draft was fully cleared');
+  assert.equal(h.requests.length, 2, 'the queued follow-up still pumped');
+  assert.equal(payloadOf(h, 1).message, 'ikinci soru');
+});
+
+test('hunt5 5b: an exact doubled string typed after the grace window still cancels', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_DB3`, 'bir'));
+  h.api.scan();
+  complete(h.requests[0], 'Tamam');
+  assert.equal(h.api.state.pending, null, 'the first generation finished');
+
+  const RealDate = Date;
+  const nowMs = RealDate.now() + 2000;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_DB4`, 'ikinci soru'));
+  h.api.scan();
+  assert.notEqual(h.api.state.pending, null, 'a new generation is running');
+  h.api.notifyComposerActivity('TamamTamam');
+  assert.equal(h.api.state.userTyping, true, 'doubled old text after grace is real typing');
+  assert.match(h.api.state.lastCancelReason, /user-typing/);
+  assert.equal(h.api.state.pending, null, 'the new generation was cancelled');
+});

@@ -793,6 +793,24 @@ export function seedTurns(messages) {
 // ---------------------------------------------------------------------------
 // Responses API SSE parsing (bounded, requires response.completed)
 // ---------------------------------------------------------------------------
+/**
+ * A generation can end in the middle of SPLIT_MARKER — either because the
+ * provider cut it mid-token or because the reply cap sliced through it. Such
+ * a trailing proper prefix (e.g. `[[SPL`) is meaningless on its own and would
+ * leak a literal marker fragment into the reply and splitReply's parts, so
+ * drop it. A complete marker is valid and is left intact.
+ */
+function stripTrailingPartialSplitMarker(value) {
+  const chars = Array.from(value);
+  if (!chars.length || value.endsWith(SPLIT_MARKER)) return value;
+  for (let n = SPLIT_MARKER.length - 1; n >= 1; n -= 1) {
+    if (chars.length < n) continue;
+    const tail = chars.slice(chars.length - n).join('');
+    if (SPLIT_MARKER.startsWith(tail)) return chars.slice(0, chars.length - n).join('');
+  }
+  return value;
+}
+
 export async function parseResponsesStream(body, { limits = LIMITS, signal } = {}) {
   if (!body || typeof body.getReader !== 'function') throw new CompanionError('inference_failed');
   const reader = body.getReader();
@@ -846,7 +864,10 @@ export async function parseResponsesStream(body, { limits = LIMITS, signal } = {
   }
 
   if (!completed) throw new CompanionError('inference_failed');
-  return text.slice(0, limits.maxReplyChars);
+  // Cap by Unicode code points so the limit agrees with splitReply, the
+  // request validators and the userscript (which all use Array.from).
+  const capped = Array.from(text).slice(0, limits.maxReplyChars).join('');
+  return stripTrailingPartialSplitMarker(capped);
 }
 
 // ---------------------------------------------------------------------------

@@ -3433,3 +3433,56 @@ describe('hunt4-fix: splitReply reply-cap contract', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Hunt 5 fix: parseResponsesStream must cap the reply by Unicode code points
+// (matching splitReply, the validators and the userscript), and must not let a
+// trailing partial [[SPLIT]] marker — literal or truncation-induced — leak.
+// ---------------------------------------------------------------------------
+describe('hunt5-fix: parseResponsesStream code-point cap + partial marker', () => {
+  const cap = LIMITS.maxReplyChars;
+
+  test('hunt5-fix 1: a 1500-emoji generation keeps 1500 code points', async () => {
+    const res = sseResponse([
+      { type: 'response.output_text.delta', delta: '🙂'.repeat(1500) },
+      { type: 'response.completed' },
+    ]);
+    const out = await parseResponsesStream(res.body, { limits: LIMITS });
+    assert.equal(Array.from(out).length, 1500);
+  });
+
+  test('hunt5-fix 2: a stream ending in a literal partial marker leaks no fragment', async () => {
+    for (const partial of ['[', '[[', '[[S', '[[SP', '[[SPL', '[[SPLI', '[[SPLIT', '[[SPLIT]']) {
+      const res = sseResponse([
+        { type: 'response.output_text.delta', delta: `hello ${partial}` },
+        { type: 'response.completed' },
+      ]);
+      const out = await parseResponsesStream(res.body, { limits: LIMITS });
+      assert.ok(!out.includes(partial), `partial ${JSON.stringify(partial)} leaked into ${JSON.stringify(out)}`);
+      assert.equal(out.trim(), 'hello', `partial ${JSON.stringify(partial)} left residue`);
+    }
+  });
+
+  test('hunt5-fix 3: truncation inside [[SPLIT]] drops the partial marker', async () => {
+    // The cap cuts a generation in the middle of the marker; the [[SPL tail
+    // must not survive into the returned reply.
+    const prefix = 'a'.repeat(cap - 5);
+    const res = sseResponse([
+      { type: 'response.output_text.delta', delta: `${prefix}[[SPLIT]]tail` },
+      { type: 'response.completed' },
+    ]);
+    const out = await parseResponsesStream(res.body, { limits: LIMITS });
+    assert.equal(out, prefix);
+    assert.ok(!out.includes('['), 'partial marker leaked after truncation');
+  });
+
+  test('hunt5-fix 4: ordinary text and a complete marker are unchanged', async () => {
+    for (const text of ['Hello, world!', 'one[[SPLIT]]two', 'one[[SPLIT]]', 'ends with ] and [word]']) {
+      const res = sseResponse([
+        { type: 'response.output_text.delta', delta: text },
+        { type: 'response.completed' },
+      ]);
+      assert.equal(await parseResponsesStream(res.body, { limits: LIMITS }), text);
+    }
+  });
+});

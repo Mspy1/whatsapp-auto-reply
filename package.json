@@ -8,7 +8,7 @@
     "start": "node companion.mjs",
     "signin": "node companion.mjs signin",
     "signout": "node companion.mjs signout",
-    "test": "node --test companion.test.mjs"
+    "test": "node --test companion.test.mjs userscript.test.cjs"
   },
   "engines": {
     "node": ">=22"

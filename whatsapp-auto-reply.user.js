@@ -1651,7 +1651,7 @@
     // Clear only the exact draft we inserted, even if cancellation came from
     // an external epoch/recipient/typing change while a part was pending.
     if (pending && pending.draftEditable && typeof pending.ownDraft === 'string') {
-      clearOwnDraft(pending.draftEditable, pending.ownDraft);
+      clearOwnDraftSmart(pending.draftEditable, pending.ownDraft);
     }
     stopTimer(); // clear every timer while the pending object is still reachable
     state.pending = null;
@@ -2182,21 +2182,52 @@
     pruneOwnTextGrace(); // bounded, time-pruned on every check
     return state.recentOwnTexts.has(text);
   }
+  function activeOwnTexts() {
+    var pending = state.pending;
+    if (!pending) return [];
+    var drafts = pending.ownDrafts || [];
+    if (!drafts.length && typeof pending.ownDraft === 'string') drafts = [pending.ownDraft];
+    return drafts;
+  }
+  // A Lexical double-commit can emit exactly part+part. Exempt ONLY that exact
+  // doubling of a text from the ACTIVE generation or the short grace map;
+  // never a symmetric-half/prefix heuristic and never page-load-global memory.
+  function isExactDoubledOwnText(text, drafts) {
+    if (!text) return false;
+    for (var i = 0; i < drafts.length; i += 1) {
+      var part = drafts[i];
+      if (typeof part === 'string' && part && text === part + part) return true;
+    }
+    return false;
+  }
+  function isRecentlyDoubledOwnText(text) {
+    if (!text || !state.recentOwnTexts || !state.recentOwnTexts.size) return false;
+    pruneOwnTextGrace();
+    var found = false;
+    state.recentOwnTexts.forEach(function (expiresAt, key) {
+      if (!found && expiresAt && expiresAt > Date.now() && text === key + key) found = true;
+    });
+    return found;
+  }
+  function isExemptOwnText(text) {
+    if (!text) return false;
+    if (isRecentOwnText(text)) return true; // exact grace entry
+    var active = activeOwnTexts();
+    if (active.indexOf(text) !== -1) return true; // active part of THIS generation
+    return isExactDoubledOwnText(text, active) || isRecentlyDoubledOwnText(text);
+  }
 
   function notifyComposerActivity(value) {
     if (state.programmaticInsert) return;
     // An async Lexical commit can emit `input` AFTER programmaticInsert is
     // cleared. Multi-part sequences keep every text we inserted until the
     // sequence ends, so a late commit for part N cannot cancel parts N+1..3.
-    // Any other text is still real user typing and cancels immediately.
+    // The same applies to an exact part+part double-commit, but only while
+    // that part is active or inside the short grace window. Any other text
+    // is still real user typing and cancels immediately.
     var text = (typeof value === 'string') ? value.trim() : '';
-    if (text && isRecentOwnText(text)) {
+    if (text && isExemptOwnText(text)) {
       render(); // late async commit of our own reply, even after finishPending
-      return;
-    }
-    var ownTexts = state.pending && state.pending.ownDrafts;
-    if (ownTexts && text && ownTexts.indexOf(text) !== -1) {
-      render(); // a late commit of an earlier part of THIS generation
       return;
     }
     state.userTyping = (typeof value === 'string') ? value.trim().length > 0 : !!value;
@@ -2340,8 +2371,13 @@
   function finishPending(reason) {
     // Seed the short grace from the generation that is ending, BEFORE its
     // ownDrafts becomes unreachable. Earlier generations get no exemption.
+    // A failed self-test must not strand "Test message running": the row
+    // timeout backstop checks testRowId before acting, so the terminal status
+    // has to be written here while the row id is still live. Success and
+    // cancellation already set their own status before reaching this path.
     rememberFinishedOwnTexts(state.pending);
-    removeTestRow('');
+    if (reason && state.testRowId) removeTestRow('Test message failed: ' + reasonText(reason));
+    else removeTestRow('');
     stopTimer();
     state.pending = null;
     if (reason) state.lastCancelReason = reason;
@@ -2359,6 +2395,16 @@
     finishPending(reason);
   }
 
+  // Cleanup after a cancel/finished generation must also remove an exact
+  // part+part double-commit, otherwise the duplicate survives, keeps the
+  // composer dirty and blocks the queued follow-up forever.
+  function clearOwnDraftSmart(editable, reply) {
+    var doubled = false;
+    if (editable && typeof reply === 'string' && typeof api.dom.getElementText === 'function') {
+      doubled = String(api.dom.getElementText(editable)) === String(reply) + String(reply);
+    }
+    return clearOwnDraft(editable, reply, doubled);
+  }
   function clearOwnDraft(editable, reply, allowDouble) {
     if (!editable) return true;
     var wasProgrammatic = state.programmaticInsert;
@@ -2488,7 +2534,7 @@
         return;
       }
       if (Date.now() >= state.sendConfirmDeadline) {
-        clearOwnDraft(editable, reply);
+        clearOwnDraftSmart(editable, reply);
         state.lastError = 'send-not-confirmed';
         cancelPending('send-not-confirmed');
         return;
@@ -2510,7 +2556,7 @@
       if (token !== state.epoch || (state.pending && state.pending.token !== token)) return;
       if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) return;
       if (Date.now() >= deadline) {
-        var cleared = clearOwnDraft(editable, reply);
+        var cleared = clearOwnDraftSmart(editable, reply);
         state.lastError = 'send-not-confirmed';
         render();
         // finishPending() already ran and its pump was blocked by this draft.
@@ -2557,7 +2603,7 @@
     }
     function attempt() {
       if (token !== state.epoch || !state.pending || state.pending.token !== token) {
-        clearOwnDraft(editable, reply); // epoch/recipient change: never leave our draft behind
+        clearOwnDraftSmart(editable, reply); // epoch/recipient change: never leave our draft behind
         cleanup();
         return;
       }
@@ -3269,10 +3315,32 @@
   function isActivationKey(key) {
     return key === 'Enter' || key === ' ' || key === 'Spacebar';
   }
+  // A held Escape's auto-repeats are delivered to a NEW target after the first
+  // press hides/blurs the focused in-panel node (usually <body>). WhatsApp
+  // listens at the window, so every Escape inside a short grace window opened
+  // by the first panel-owned press is consumed wherever focus has moved since.
+  var ESCAPE_GRACE_MS = 1000;
+  var escapeGraceUntil = 0;
+  function focusStablePanelControl(target) {
+    var preferred = null;
+    if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) preferred = els.logButton;
+    else if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) preferred = els.disclosureButton;
+    else if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) preferred = els.settingsButton;
+    var candidates = [preferred, els.disclosureButton, els.settingsButton, els.logButton];
+    for (var i = 0; i < candidates.length; i += 1) {
+      var button = candidates[i];
+      if (button && button.focus && els.panel && els.panel.contains && els.panel.contains(button)) {
+        button.focus(); // never blur to <body>: that hands the next repeat to WhatsApp
+        return true;
+      }
+    }
+    return false;
+  }
   function onKey(event) {
     if (!isTrusted(event)) return;
     var target = event && event.target;
     var repeated = !!event.repeat;
+    var now = Date.now();
     // Activation keys are consumed BEFORE the global repeat guard: a held key
     // must not let the native button click toggle a disclosure or badge twice.
     if (isActivationKey(event.key) &&
@@ -3292,21 +3360,43 @@
     // Escape is panel-owned even when focus sits in one of our form fields, and
     // even on every auto-repeat of a held key. WhatsApp listens for Escape at
     // the window: if only the first press were consumed, a held Escape would
-    // propagate to WhatsApp and silently close the chat. Consume each repeat
-    // but act only on the first press. This stays ABOVE the global repeat guard;
-    // F8/F9/E and every other key remain repeat-suppressed below it.
-    if (event.key === 'Escape' && inPanel(target)) {
+    // propagate to WhatsApp and silently close the chat. Two defenses:
+    //   (a) the first press restores focus to a stable in-panel disclosure
+    //       instead of blurring to <body>;
+    //   (b) a short global grace consumes repeats even if focus DID move off
+    //       the panel. A deliberate fresh Escape outside the panel ends grace.
+    // This stays ABOVE the global repeat guard; F8/F9/E and every other key
+    // remain repeat-suppressed below it.
+    if (event.key === 'Escape') {
+      var graceActive = now < escapeGraceUntil;
+      if (graceActive && repeated) {
+        event.preventDefault();
+        if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+        return;
+      }
+      if (inPanel(target)) {
+        if (!repeated) escapeGraceUntil = now + ESCAPE_GRACE_MS;
+        event.preventDefault();
+        if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+        if (!repeated) {
+          if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
+            closeLogPanel();
+            return; // closeLogPanel() already focuses the Log disclosure
+          }
+          if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
+          if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
+          focusStablePanelControl(target);
+        }
+        return;
+      }
+      if (graceActive && !repeated) escapeGraceUntil = 0; // deliberate press, let WhatsApp see it
+    }
+    if (repeated && isActivationKey(event.key) && inPanel(target) &&
+        String((target && (target.tag || target.tagName)) || '').toUpperCase() === 'BUTTON') {
+      // Held Enter/Space on ANY panel button would otherwise generate repeated
+      // native clicks (addTrustedButton only checks isTrusted, not repeat).
       event.preventDefault();
       if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
-      if (!repeated) {
-        if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
-          closeLogPanel();
-          return; // keep focus on the Log disclosure, do not blur it
-        }
-        if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
-        if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
-        if (target.blur) target.blur();
-      }
       return;
     }
     if (repeated) return; // trusted only, no key repeat for every other control
@@ -3364,6 +3454,7 @@
     button.textContent = label;
     button.addEventListener('click', function (event) {
       if (!isTrusted(event)) return;
+      if (event && event.repeat) return; // a held key must never activate twice
       handler();
     });
     parent.appendChild(button);
