@@ -1143,7 +1143,9 @@ describe('network deadline and revocation', () => {
     assert.deepEqual(await companion.signOut(), { remoteRevoked: true, hadRemoteSession: true });
     assert.equal(revoked, 1);
     assert.equal(await storage.get('connection.json'), null);
-    assert.equal(await storage.get('registration.json'), null);
+    // The issued client mapping is NOT a credential: keep it so sign-in can
+    // reauthorize the same client instead of registering a new one.
+    assert.deepEqual(await storage.get('registration.json'), { clientId: 'oaiapp_client_1' });
   });
 
   test('signOut keeps local removal when remote revocation fails', async () => {
@@ -2825,7 +2827,7 @@ describe('companion hardening (task 5)', () => {
       const stored = await storage.get('connection.json');
       assert.equal(stored.status, 'requires_reauth');
       assert.equal(stored.refreshToken, 'rt2', 'the rotated refresh token is retained for re-auth');
-      assert.deepEqual(await companion.getSession(), { connected: false });
+      assert.deepEqual(await companion.getSession(), { connected: false, requiresReauth: true });
     } finally { await companion.stop(); }
   }
 
@@ -3207,7 +3209,7 @@ describe('task 8: self-test isolation and residual privacy', () => {
     assert.deepEqual(revoked.slice().sort(), [['chatgpt', 'rt-quarantined'], ['other', 'rt-other']].sort());
     assert.equal(await storage.get('connection.json'), null);
     assert.equal(await storage.get(`connection_${second}.json`), null);
-    assert.equal(await storage.get('registration.json'), null);
+    assert.deepEqual(await storage.get('registration.json'), { clientId: 'oaiapp_client_1' });
   });
 });
 
@@ -4256,5 +4258,417 @@ describe('hunt9-fix: joined reply cap and non-rotating sign-out revocation', () 
     assert.deepEqual(revoked.slice().sort(), ['rt', 'rt-live-h9'].sort());
     assert.deepEqual(out, { remoteRevoked: true, hadRemoteSession: true },
       'the distinct live token revoked cleanly, so the spent-token failure is excusable');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hunt11-fix #1: registration.json is a client mapping, not a credential. It
+// must survive sign-out so the next sign-in reauthorizes the issued client and
+// passes the retained id token as id_token_hint.
+// ---------------------------------------------------------------------------
+describe('hunt11-fix: registration retention and id_token_hint', () => {
+  const H11_SECRET = 'h11'.padEnd(43, '1');
+
+  test('hunt11-fix 1: signOut then signIn reuses client_id and sends id_token_hint', async () => {
+    const storage = memoryStorage();
+    const authUrls = [];
+    let codes = 0;
+    const opener = async (url) => {
+      const authUrl = new URL(url);
+      authUrls.push(authUrl);
+      codes += 1;
+      const callback = new URL(authUrl.searchParams.get('redirect_uri'));
+      callback.searchParams.set('code', `code-${codes}`);
+      callback.searchParams.set('state', authUrl.searchParams.get('state'));
+      callback.searchParams.set('client_id', 'oaiapp_issued');
+      await new Promise((resolve, reject) => {
+        http.get(callback.toString(), (res) => { res.resume(); res.on('end', resolve); }).on('error', reject);
+      });
+    };
+    const provider = fakeProvider({
+      async exchangeCode() {
+        return {
+          accessToken: 'at', refreshToken: 'rt', idToken: 'id-token-1',
+          expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' '),
+        };
+      },
+      async revoke() { return true; },
+    });
+    const companion = createCompanion({
+      port: 0, redirectPort: 0, pairingSecret: H11_SECRET, storage,
+      provider, browserOpener: opener, log: () => {},
+    });
+
+    await companion.signIn();
+    assert.equal(authUrls[0].searchParams.get('client_id'), 'dynamic_agent_client');
+    assert.equal(authUrls[0].searchParams.has('id_token_hint'), false);
+    assert.equal((await storage.get('connection.json')).idToken, 'id-token-1');
+
+    assert.deepEqual(await companion.signOut(), { remoteRevoked: true, hadRemoteSession: true });
+    assert.equal(await storage.get('connection.json'), null, 'credentials are deleted');
+    assert.deepEqual(await storage.get('registration.json'),
+      { clientId: 'oaiapp_issued', idToken: 'id-token-1' }, 'the issued client mapping survives sign-out');
+
+    await companion.signIn();
+    assert.equal(authUrls[1].searchParams.get('client_id'), 'oaiapp_issued', 'reauthorizes the issued client');
+    assert.equal(authUrls[1].searchParams.get('id_token_hint'), 'id-token-1', 'retained id token is a hint');
+    assert.equal((await storage.get('connection.json')).clientId, 'oaiapp_issued');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hunt11-fix #2: a sign-in must not clear another provider's rotated grant or
+// invalidate another provider's in-flight refresh. Credential generations are
+// per provider; only the signed-in provider's tracking is discarded.
+// ---------------------------------------------------------------------------
+describe('hunt11-fix: per-provider credential generations', () => {
+  const H11G_SECRET = 'h11g'.padEnd(43, 'g');
+
+  const providersWithOther = () => ({
+    ...DEFAULT_PROVIDERS,
+    other: Object.freeze({ ...DEFAULT_PROVIDERS.chatgpt, id: 'other', label: 'Other' }),
+  });
+
+  async function twoProviderStorage() {
+    const storage = connectedStorage(); // fresh chatgpt grant
+    await storage.set('connection_other.json', {
+      ...(await storage.get('connection.json')),
+      clientId: 'other-client',
+      refreshToken: 'rt-other',
+      expiresAt: Date.now() - 1000, // force a rotation on /reply
+      model: 'test-model',
+    });
+    return storage;
+  }
+
+  test('hunt11-fix 2: sign-in leaves another provider\'s in-flight refresh able to complete', async () => {
+    const storage = await twoProviderStorage();
+    let releaseOther;
+    const gate = new Promise((r) => { releaseOther = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+
+    const otherClient = fakeProvider({
+      async refreshToken() {
+        markStarted();
+        await gate;
+        return {
+          accessToken: 'at-other-rotated', refreshToken: 'rt-other-rotated',
+          expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' '),
+        };
+      },
+    });
+    const chatgptClient = fakeProvider({
+      async exchangeCode() {
+        return {
+          accessToken: 'at-chatgpt-new', refreshToken: 'rt-chatgpt-new', idToken: 'it-chatgpt-new',
+          expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' '),
+        };
+      },
+      // Release the other provider's refresh after sign-in has bumped its own
+      // generation but before it awaits in-flight refreshes.
+      async listModels() { setImmediate(() => releaseOther()); return [{ slug: 'test-model', displayName: 'Test' }]; },
+    });
+    const companion = createCompanion({
+      port: 0, redirectPort: 0, pairingSecret: H11G_SECRET, storage,
+      providers: providersWithOther(),
+      providerClients: { chatgpt: chatgptClient, other: otherClient },
+      browserOpener: callbackOpener(), log: () => {},
+    });
+    try {
+      await companion.start();
+      const post = raw(companion.address().port, {
+        headers: authHeader(H11G_SECRET),
+        body: JSON.stringify({ message: 'hi', availability: 'free', provider: 'other' }),
+      });
+      await started; // other's rotation is in flight
+      const session = await companion.signIn(); // bumps ONLY chatgpt's generation
+      const res = await post;
+      assert.equal(session.connected, true);
+      assert.equal(res.status, 200, 'the other provider\'s refresh still completes');
+      const otherConn = await storage.get('connection_other.json');
+      assert.equal(otherConn.refreshToken, 'rt-other-rotated', 'other\'s rotated grant is persisted');
+      assert.equal(otherConn.accessToken, 'at-other-rotated');
+      const chatgptConn = await storage.get('connection.json');
+      assert.equal(chatgptConn.refreshToken, 'rt-chatgpt-new', 'sign-in grant is intact');
+    } finally {
+      releaseOther();
+      await companion.stop();
+    }
+  });
+
+  test('hunt11-fix 3: sign-in keeps another provider\'s tracked rotated grant for signOut', async () => {
+    const base = await twoProviderStorage();
+    let skipOnce = true;
+    const storage = {
+      ...base,
+      async set(name, value) {
+        // Simulate a signOut landing between the network call and the disk
+        // write: the rotated token is tracked but never reaches the file.
+        if (name === 'connection_other.json' && value?.refreshToken === 'rt-other-rotated' && skipOnce) {
+          skipOnce = false;
+          return;
+        }
+        return base.set(name, value);
+      },
+    };
+    const revoked = [];
+    const clientFor = (id) => fakeProvider({
+      async refreshToken() {
+        return {
+          accessToken: 'at-other-rotated', refreshToken: 'rt-other-rotated',
+          expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' '),
+        };
+      },
+      async exchangeCode() {
+        return {
+          accessToken: 'at-chatgpt-new', refreshToken: 'rt-chatgpt-new', idToken: 'it-chatgpt-new',
+          expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' '),
+        };
+      },
+      async revoke({ refreshToken }) { revoked.push([id, refreshToken]); return true; },
+    });
+    const companion = createCompanion({
+      port: 0, redirectPort: 0, pairingSecret: H11G_SECRET, storage,
+      providers: providersWithOther(),
+      providerClients: { chatgpt: clientFor('chatgpt'), other: clientFor('other') },
+      browserOpener: callbackOpener(), log: () => {},
+    });
+    try {
+      await companion.start();
+      const res = await raw(companion.address().port, {
+        headers: authHeader(H11G_SECRET),
+        body: JSON.stringify({ message: 'hi', availability: 'free', provider: 'other' }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal((await storage.get('connection_other.json')).refreshToken, 'rt-other', 'rotation never reached disk');
+
+      await companion.signIn(); // discards only chatgpt's obsolete tracked grant
+      assert.deepEqual(await companion.signOut(), { remoteRevoked: true, hadRemoteSession: true });
+      assert.deepEqual(revoked.slice().sort(), [
+        ['chatgpt', 'rt-chatgpt-new'],
+        ['other', 'rt-other'],
+        ['other', 'rt-other-rotated'],
+      ].sort(), 'the other provider\'s tracked rotated grant is still revoked');
+    } finally { await companion.stop(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hunt11-fix #3: a provider-confirmed disconnection (unusable refresh token or
+// an authoritative inference rejection) must become a durable reauth state and
+// surface through getSession. Transient 5xx/timeouts change nothing.
+// ---------------------------------------------------------------------------
+describe('hunt11-fix: confirmed disconnection becomes a reauth state', () => {
+  const H11R_SECRET = 'h11r'.padEnd(43, 'r');
+  const REAUTH_MESSAGE = 'The connection was disconnected. Sign in again.';
+
+  const discovery = {
+    issuer: ISSUER,
+    authorization_endpoint: `${ISSUER}/authorize`,
+    token_endpoint: `${ISSUER}/token`,
+    jwks_uri: `${ISSUER}/jwks`,
+  };
+
+  test('hunt11-fix 4: an invalid_grant refresh marks reauth and never reuses the token', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000; // force a refresh
+    await storage.set('connection.json', conn);
+    let tokenCalls = 0;
+    const provider = createProviderClient({
+      discovery,
+      fetchImpl: async (url) => {
+        assert.equal(url, `${ISSUER}/token`);
+        tokenCalls += 1;
+        return Response.json({ error: 'invalid_grant', error_description: 'Refresh token revoked' }, { status: 400 });
+      },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: H11R_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const post = () => raw(companion.address().port, {
+        headers: authHeader(H11R_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      const first = await post();
+      assert.equal(first.status, 503);
+      assert.equal(JSON.parse(first.body).error, REAUTH_MESSAGE);
+      assert.deepEqual(await companion.getSession(), { connected: false, requiresReauth: true });
+      assert.equal((await storage.get('connection.json')).status, 'requires_reauth');
+
+      const second = await post();
+      assert.equal(second.status, 503, 'the quarantined token set is never reused');
+      assert.equal(tokenCalls, 1, 'no second refresh with the unusable token');
+    } finally { await companion.stop(); }
+  });
+
+  test('hunt11-fix 5: a transient 503 on refresh leaves the connection unchanged', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000;
+    await storage.set('connection.json', conn);
+    let tokenCalls = 0;
+    const provider = createProviderClient({
+      discovery,
+      fetchImpl: async () => {
+        tokenCalls += 1;
+        return new Response('temporarily unavailable', { status: 503 });
+      },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: H11R_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const post = () => raw(companion.address().port, {
+        headers: authHeader(H11R_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.notEqual((await post()).status, 200);
+      assert.deepEqual(await companion.getSession(), { connected: true, model: 'test-model' },
+        'transient failure is not a reauth');
+      assert.equal((await storage.get('connection.json')).status, 'connected');
+      assert.notEqual((await post()).status, 200, 'a later request may retry the refresh');
+      assert.equal(tokenCalls, 2, 'the transient grant was not discarded');
+    } finally { await companion.stop(); }
+  });
+
+  test('hunt11-fix 6: an inference disconnection marks reauth; a 5xx does not', async () => {
+    for (const [status, expectReauth] of [[401, true], [500, false]]) {
+      const storage = connectedStorage(); // fresh token + model: no refresh needed
+      let streams = 0;
+      const provider = createProviderClient({
+        discovery,
+        fetchImpl: async (url) => {
+          assert.equal(url, `${RESOURCE}/responses`);
+          streams += 1;
+          return new Response('', { status });
+        },
+      });
+      const companion = createCompanion({
+        port: 0, pairingSecret: H11R_SECRET, storage, provider, log: () => {},
+      });
+      try {
+        await companion.start();
+        const post = () => raw(companion.address().port, {
+          headers: authHeader(H11R_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+        });
+        const first = await post();
+        assert.notEqual(first.status, 200);
+        if (expectReauth) {
+          assert.equal(JSON.parse(first.body).error, REAUTH_MESSAGE);
+          assert.deepEqual(await companion.getSession(), { connected: false, requiresReauth: true });
+          assert.equal((await storage.get('connection.json')).status, 'requires_reauth');
+          await post();
+          assert.equal(streams, 1, 'the disconnected token set is never reused for inference');
+        } else {
+          assert.deepEqual(await companion.getSession(), { connected: true, model: 'test-model' });
+          assert.equal((await storage.get('connection.json')).status, 'connected');
+          await post();
+          assert.equal(streams, 2, 'a transient inference failure is retryable');
+        }
+      } finally { await companion.stop(); }
+    }
+  });
+
+  test('hunt11-fix 7: every documented unusable-token code maps to reauth (5xx does not)', async () => {
+    for (const code of [
+      'invalid_grant', 'invalid_refresh_token', 'refresh_token_reused', 'subscription_sharing_invalid_user',
+    ]) {
+      const provider = createProviderClient({
+        discovery,
+        fetchImpl: async () => Response.json({ error: code }, { status: 400 }),
+      });
+      await assert.rejects(
+        () => provider.refreshToken({ clientId: 'c', refreshToken: 'r' }),
+        (err) => err instanceof CompanionError && err.code === 'reauth_required',
+        `${code} must be a confirmed reauth`,
+      );
+    }
+    const transient = createProviderClient({
+      discovery,
+      fetchImpl: async () => Response.json({ error: 'invalid_grant' }, { status: 500 }),
+    });
+    await assert.rejects(
+      () => transient.refreshToken({ clientId: 'c', refreshToken: 'r' }),
+      (err) => err instanceof CompanionError && err.code === 'invalid_token_response',
+      'a 5xx is not a provider-confirmed disconnection',
+    );
+  });
+
+  // Once armed, the first connection read after a rejected inference still sees
+  // the old grant; a concurrent sign-in then replaces it before the quarantine's
+  // re-check read. Deterministic equivalent of that real-world race.
+  function racedSignInStorage() {
+    const base = connectedStorage();
+    let armed = false;
+    let reads = 0;
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const storage = {
+      ...base,
+      async get(name) {
+        const value = await base.get(name);
+        if (name === 'connection.json' && armed && value?.status === 'connected') {
+          reads += 1;
+          if (reads === 1) {
+            markStarted();
+            await base.set('connection.json', {
+              ...value,
+              accessToken: 'at-fresh-race', refreshToken: 'rt-fresh-race',
+              idToken: 'it-fresh-race', savedAt: new Date().toISOString(),
+            });
+          }
+        }
+        return value;
+      },
+    };
+    return { storage, started, arm: () => { armed = true; } };
+  }
+
+  test('hunt11-fix 8: a concurrent fresh sign-in is not clobbered by the quarantine', async () => {
+    const { storage, started, arm } = racedSignInStorage();
+    const provider = fakeProvider({
+      async streamResponse() { arm(); throw new CompanionError('reauth_required'); },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: H11R_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const res = await raw(companion.address().port, {
+        headers: authHeader(H11R_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.equal(res.status, 503, 'the inference still reports the disconnection');
+      await started;
+      const session = await companion.getSession();
+      assert.equal(session.connected, true, 'the freshly signed-in session survives');
+      assert.equal(session.requiresReauth, undefined);
+      const stored = await storage.get('connection.json');
+      assert.equal(stored.status, 'connected');
+      assert.equal(stored.refreshToken, 'rt-fresh-race', 'the new grant is not overwritten by stale reauth');
+      assert.equal(stored.accessToken, 'at-fresh-race');
+    } finally { await companion.stop(); }
+  });
+
+  test('hunt11-fix 9: a genuine disconnection still quarantines (no intervening sign-in)', async () => {
+    const { storage } = racedSignInStorage(); // not armed: no concurrent commit
+    const provider = fakeProvider({
+      async streamResponse() { throw new CompanionError('reauth_required'); },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: H11R_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const res = await raw(companion.address().port, {
+        headers: authHeader(H11R_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.equal(res.status, 503);
+      assert.equal(JSON.parse(res.body).error, REAUTH_MESSAGE);
+      assert.deepEqual(await companion.getSession(), { connected: false, requiresReauth: true });
+      assert.equal((await storage.get('connection.json')).status, 'requires_reauth');
+    } finally { await companion.stop(); }
   });
 });

@@ -15,7 +15,7 @@ OpenAI documents [Sign in with ChatGPT for local personal and open-source apps](
    node companion.mjs serve
    ```
 
-   Approve **ChatGPT plan usage** in the browser. Leave `serve` running. On first setup it prints a pairing secret; enter it once in the panel. The secret is saved locally and reused on every restart. To rotate it deliberately: `node companion.mjs rotate-secret`, restart `serve`, and paste the new secret shown at startup.
+   Approve **ChatGPT plan usage** in the browser. Leave `serve` running. Every `serve` launch prints the pairing secret (it is persisted, so the value stays the same across restarts); enter it once in the panel. To rotate it deliberately: `node companion.mjs rotate-secret`, restart `serve`, and paste the new secret shown at startup.
 
 2. In Tampermonkey create a new script, replace the template with all of `whatsapp-auto-reply.user.js`, save, and reload `https://web.whatsapp.com/`. If Chrome blocks userscripts, enable **Allow User Scripts** on Tampermonkey's extension details page.
 
@@ -60,7 +60,7 @@ The companion keeps a bounded local history (last 12 messages, 1,000 Unicode **c
 node companion.mjs clear-history <conversationId>
 ```
 
-`signout` removes OAuth credentials but intentionally keeps the local pairing secret and conversation history. **Stop `serve` first**, then wipe a conversation with the `node companion.mjs clear-history <conversationId>` command shown above (repeat for each conversation id). `clear-history` runs in its own process and cannot invalidate the cache of a still-running `serve` — that server would rewrite `history_*.json` on its next reply. For the same reason, deleting `history_*.json` by hand only works when `serve` is stopped; a manual delete while it is live will be undone.
+`signout` removes the access and refresh tokens (and revokes them at the provider) but intentionally keeps the issued client registration and its ID token for reauthorization, plus the local pairing secret and conversation history. **Stop `serve` first**, then wipe a conversation with the `node companion.mjs clear-history <conversationId>` command shown above (repeat for each conversation id). `clear-history` runs in its own process and cannot invalidate the cache of a still-running `serve` — that server would rewrite `history_*.json` on its next reply. For the same reason, deleting `history_*.json` by hand only works when `serve` is stopped; a manual delete while it is live will be undone.
 
 ## Model & effort
 

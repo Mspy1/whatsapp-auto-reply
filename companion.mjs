@@ -356,6 +356,7 @@ const PUBLIC_ERRORS = Object.freeze({
   malformed_request: 'Invalid request.',
   busy: 'Service busy. Try again shortly.',
   not_connected: 'The companion is not connected. Sign in first.',
+  reauth_required: 'The connection was disconnected. Sign in again.',
   inference_failed: 'Could not generate a reply. Please try again.',
   sharing_not_enabled: 'ChatGPT plan usage is not enabled for this account.',
   invalid_model_selection: 'Unknown model, provider, or reasoning level.',
@@ -380,6 +381,14 @@ export function safeErrorMessage(code) {
 }
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// OAuth error codes that are an authoritative statement that the grant can
+// never be used again (revoked, rotated away, or the account no longer shares).
+// These are distinct from 5xx/timeouts, which are transient and must NOT flip
+// the connection into a reauth state.
+const REAUTH_ERROR_CODES = new Set([
+  'invalid_grant', 'invalid_refresh_token', 'refresh_token_reused', 'subscription_sharing_invalid_user',
+]);
 
 const hasSharingScopes = (scopes) => Array.isArray(scopes) &&
   scopes.includes('resource.invoke') && scopes.includes('chatgpt.tokens.use.direct');
@@ -1130,6 +1139,16 @@ export function createProviderClient(options = {}) {
     } catch {
       throw new CompanionError('provider_unavailable');
     }
+    // A 4xx with a documented unusable-grant code is the provider CONFIRMING
+    // that the credential is dead. Surface it distinctly so the companion can
+    // quarantine the connection instead of reporting connected:true forever.
+    // A 5xx carrying the same code is still transient and is not a confirmation.
+    if (form.get('grant_type') === 'refresh_token' &&
+        res.status >= 400 && res.status < 500 &&
+        isObject(data) && typeof data.error === 'string' && REAUTH_ERROR_CODES.has(data.error)) {
+      throw new CompanionError('reauth_required');
+    }
+
     if (!res.ok || !isObject(data)) throw new CompanionError('invalid_token_response');
 
     if (typeof data.scope !== 'string' && !allowMissingScope) throw new CompanionError('invalid_token_response');
@@ -1239,7 +1258,13 @@ export function createProviderClient(options = {}) {
     } catch {
       throw new CompanionError('inference_failed');
     }
-    if (!res.ok) throw new CompanionError('inference_failed');
+    if (!res.ok) {
+      // 401/403 at the inference endpoint is the provider rejecting the token
+      // set itself (disconnection), not a transient generation failure. 5xx and
+      // timeouts stay retryable and must not quarantine the connection.
+      if (res.status === 401 || res.status === 403) throw new CompanionError('reauth_required');
+      throw new CompanionError('inference_failed');
+    }
     const contentType = res.headers?.get?.('content-type')?.split(';', 1)[0]?.trim()?.toLowerCase();
     if (contentType && contentType !== 'text/event-stream') throw new CompanionError('inference_failed');
     return parseResponsesStream(res.body, { signal, limits });
@@ -1508,9 +1533,13 @@ export function createCompanion(options = {}) {
   // that spent a rotating token while signOut deleted the credential must never
   // write the rotated grant back (resurrecting a connected connection) or hand
   // that token to a caller. The generation also detects a concurrent sign-in
-  // replacing the grant while the network call was in flight.
+  // replacing the grant while the network call was in flight. Generations are
+  // PER PROVIDER: signing into one provider must not invalidate a different
+  // provider's legitimate in-flight refresh.
   let signingOut = false;
-  let credentialGeneration = 0;
+  const credentialGeneration = new Map();
+  const generationFor = (providerId) => credentialGeneration.get(providerId) ?? 0;
+  const bumpGeneration = (providerId) => credentialGeneration.set(providerId, generationFor(providerId) + 1);
   // signOut awaits every in-flight sign-in before deleting credentials. Without
   // this, a sign-in launched before signOut could commit its fresh grant after
   // signOut finished (or reset its guard) and resurrect a signed-out session.
@@ -1583,6 +1612,35 @@ export function createCompanion(options = {}) {
     return conn && conn.status === 'connected' ? conn : null;
   }
 
+  const sameTokenSet = (a, b) => !b || (
+    a.clientId === b.clientId && a.accessToken === b.accessToken &&
+    a.refreshToken === b.refreshToken && a.subject === b.subject
+  );
+  const writable = (providerId, generation) =>
+    !signingOut && (generation === undefined || generationFor(providerId) === generation);
+
+  /**
+   * Durably mark a connection as requiring re-authorization. The token set is
+   * kept on disk (signOut must still be able to revoke it) but readConnection()
+   * refuses it from then on, so no token from the set is ever reused.
+   *
+   * The first read/snapshot guard is not enough: a fresh sign-in can commit
+   * between that read and the write. Re-check the provider's generation and
+   * re-read the connection immediately before storage.set, and skip the write
+   * if either changed. This is the same TOCTOU discipline as assertWritable.
+   */
+  async function markRequiresReauth(providerId, expected, generation) {
+    if (!writable(providerId, generation)) return false;
+    const current = await readConnectionRaw(providerId);
+    if (!current || current.status !== 'connected' || !sameTokenSet(current, expected)) return false;
+    if (!writable(providerId, generation)) return false;
+    const verified = await readConnectionRaw(providerId);
+    if (!verified || verified.status !== 'connected' || !sameTokenSet(verified, expected)) return false;
+    if (!writable(providerId, generation)) return false;
+    await storage.set(connectionFileFor(providerId), { ...verified, status: 'requires_reauth' });
+    return true;
+  }
+
   /**
    * Actually perform one refresh. The connection is re-read here (rather than
    * trusting the caller's stale snapshot) so that a request arriving after an
@@ -1591,18 +1649,44 @@ export function createCompanion(options = {}) {
    */
   async function performRefresh(providerId, client) {
     if (signingOut) throw new CompanionError('not_connected');
-    const generation = credentialGeneration;
+    const generation = generationFor(providerId);
     const conn = await readConnection(providerId);
     if (!conn || !conn.accessToken || !conn.clientId) throw new CompanionError('not_connected');
     if (!hasSharingScopes(conn.scopes)) throw new CompanionError('sharing_not_enabled');
     if (nowMs() < conn.expiresAt - 30_000) return { conn, token: conn.accessToken };
     if (!conn.refreshToken) throw new CompanionError('not_connected');
 
-    const rotated = await client.refreshToken({
-      clientId: conn.clientId,
-      refreshToken: conn.refreshToken,
-      previousScopes: conn.scopes ?? [],
-    });
+    // The network call may have raced a signOut (which deletes the credential)
+    // or a new sign-in (which replaces the grant). Re-read the stored connection
+    // immediately before EVERY write and bail out with not_connected if it was
+    // removed or is no longer connected. Checking both before and after the
+    // async read closes the window where signOut flips the flag mid-read.
+    const assertWritable = async () => {
+      if (signingOut || generationFor(providerId) !== generation) throw new CompanionError('not_connected');
+      const current = await readConnectionRaw(providerId);
+      if (signingOut || generationFor(providerId) !== generation) throw new CompanionError('not_connected');
+      if (!current || current.status !== 'connected') throw new CompanionError('not_connected');
+    };
+
+    let rotated;
+    try {
+      rotated = await client.refreshToken({
+        clientId: conn.clientId,
+        refreshToken: conn.refreshToken,
+        previousScopes: conn.scopes ?? [],
+      });
+    } catch (err) {
+      if (err instanceof CompanionError && err.code === 'reauth_required') {
+        // The provider confirmed this grant is unusable. Park the connection in
+        // a durable reauth state so no token from the set is ever reused, while
+        // keeping the token on disk for signOut's revocation.
+        if (writable(providerId, generation)) {
+          try { await markRequiresReauth(providerId, conn, generation); } catch { /* raced signOut */ }
+        }
+        throw new CompanionError('reauth_required');
+      }
+      throw err; // transient 5xx/timeout: caller may retry, state is unchanged
+    }
 
     // The provider has already spent conn.refreshToken and issued this one.
     // Record it BEFORE the writability gate: a signOut that lands during the
@@ -1615,18 +1699,6 @@ export function createCompanion(options = {}) {
         spentToken: conn.refreshToken, // the token this rotation just consumed
       });
     }
-
-    // The network call may have raced a signOut (which deletes the credential)
-    // or a new sign-in (which replaces the grant). Re-read the stored connection
-    // immediately before EVERY write and bail out with not_connected if it was
-    // removed or is no longer connected. Checking both before and after the
-    // async read closes the window where signOut flips the flag mid-read.
-    const assertWritable = async () => {
-      if (signingOut || credentialGeneration !== generation) throw new CompanionError('not_connected');
-      const current = await readConnectionRaw(providerId);
-      if (signingOut || credentialGeneration !== generation) throw new CompanionError('not_connected');
-      if (!current || current.status !== 'connected') throw new CompanionError('not_connected');
-    };
 
     // Refresh tokens rotate on use. Persist the rotated grant BEFORE validating
     // it: a scope downgrade or identity mismatch must not strand the user by
@@ -1772,16 +1844,31 @@ export function createCompanion(options = {}) {
     // The session owns this conversation's bounded, cached history. Old
     // two-key bodies (no conversationId) stay single-turn with empty history.
     const history = await sessionHistory(session, conversationId, storage);
-    return client.streamResponse(token, {
-      model: chosen,
-      instructions: buildInstructions(availability, session.personality, splitCount),
-      message,
-      ...(messages ? { messages: messages.slice() } : {}),
-      // Snapshot: the session array is mutated by the persistence step after
-      // the reply, and the provider must see exactly the context used now.
-      history: history.slice(),
-      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-    }, { signal, limits });
+    try {
+      return await client.streamResponse(token, {
+        model: chosen,
+        instructions: buildInstructions(availability, session.personality, splitCount),
+        message,
+        ...(messages ? { messages: messages.slice() } : {}),
+        // Snapshot: the session array is mutated by the persistence step after
+        // the reply, and the provider must see exactly the context used now.
+        history: history.slice(),
+        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+      }, { signal, limits });
+    } catch (err) {
+      if (err instanceof CompanionError && err.code === 'reauth_required') {
+        // An authoritative inference rejection (e.g. 401) means the token set
+        // is no longer accepted. Park it in reauth so no later request reuses
+        // the same tokens; only the exact snapshot used here is quarantined.
+        // Snapshot the generation NOW: a sign-in committing during the quarantine
+        // write bumps it, and markRequiresReauth re-checks before writing.
+        const generation = generationFor(selectedProvider);
+        if (writable(selectedProvider, generation)) {
+          try { await markRequiresReauth(selectedProvider, conn, generation); } catch { /* raced signOut */ }
+        }
+      }
+      throw err;
+    }
   }
 
   function readBody(req, maxBytes) {
@@ -1889,7 +1976,7 @@ export function createCompanion(options = {}) {
         });
       } catch (err) {
         const code = err instanceof CompanionError ? err.code : 'internal';
-        const status = code === 'not_connected' || code === 'sharing_not_enabled' ? 503
+        const status = code === 'not_connected' || code === 'sharing_not_enabled' || code === 'reauth_required' ? 503
           : code === 'provider_unavailable' || code === 'invalid_model_catalog' ? 502
             : 500;
         if (!isDisconnected()) fail(code, status);
@@ -2029,7 +2116,7 @@ export function createCompanion(options = {}) {
     } catch (err) {
       const code = err instanceof CompanionError ? err.code : 'internal';
       const status = code === 'sharing_not_enabled' ? 503
-        : code === 'not_connected' ? 503
+        : code === 'not_connected' || code === 'reauth_required' ? 503
         : code === 'invalid_model_selection' || code === 'invalid_conversation_id' ? 400
         : code === 'busy' ? 429
         : code === 'inference_failed' ? 502
@@ -2089,7 +2176,11 @@ export function createCompanion(options = {}) {
   function address() { return server?.address() ?? null; }
 
   async function getSession() {
-    const conn = await readConnection();
+    const raw = await readConnectionRaw();
+    // A quarantined grant is not usable, but callers need a clear, distinct
+    // signal that the fix is "sign in again" rather than a generic logout.
+    if (raw?.status === 'requires_reauth') return { connected: false, requiresReauth: true };
+    const conn = raw?.status === 'connected' ? raw : null;
     return {
       connected: !!conn,
       ...(conn?.email ? { email: conn.email } : {}),
@@ -2107,10 +2198,16 @@ export function createCompanion(options = {}) {
     }
     const connected = await readConnection();
     const registration = await storage.get(REGISTRATION_FILE);
+    const retained = isObject(registration) ? registration : {};
     // An issued client ID retained from an earlier, incomplete registration is
     // reusable when there is no verified connected profile.
     const savedClientId = connected?.clientId ??
-      (isIssuedClientId(registration?.clientId) ? registration.clientId : undefined);
+      (isIssuedClientId(retained.clientId) ? retained.clientId : undefined);
+    // The retained ID token (from the just-signed-out connection or from a
+    // previous registration) is a provider-standard reauthorization hint. It
+    // identifies the previous session; it is never used as a bearer token.
+    const savedIdToken = connected?.idToken ??
+      (typeof retained.idToken === 'string' && retained.idToken ? retained.idToken : undefined);
     const state = random();
     const nonce = random();
     const verifier = random();
@@ -2141,13 +2238,17 @@ export function createCompanion(options = {}) {
       authorization.searchParams.set('ext_agent_host_id', hostRecord.hostId);
       if (!savedClientId) authorization.searchParams.set('agent_name_hint', appName);
       if (connected?.email) authorization.searchParams.set('login_hint', connected.email);
-      // No access/refresh/id tokens are ever placed in a browser URL.
+      // id_token_hint is the OIDC reauthorization hint (not a bearer token);
+      // no access or refresh token is ever placed in a browser URL.
+      if (savedIdToken) authorization.searchParams.set('id_token_hint', savedIdToken);
 
       await browserOpener(authorization.toString());
       const callback = await listener.result;
 
       // Retain the issued registration before the one-time code is exchanged.
-      await storage.set(REGISTRATION_FILE, { clientId: callback.clientId });
+      // This is a client mapping, not a credential: it survives sign-out so a
+      // later sign-in reauthorizes this client instead of registering a new one.
+      await storage.set(REGISTRATION_FILE, { ...retained, clientId: callback.clientId });
 
       const tokens = await client.exchangeCode({
         code: callback.code,
@@ -2188,29 +2289,39 @@ export function createCompanion(options = {}) {
       // awaits this sign-in, so bailing out here (instead of committing a grant
       // it is about to delete) is what keeps the session actually signed out.
       if (signingOut) throw new CompanionError('not_connected');
-      // Invalidate any in-flight refresh BEFORE committing the new grant. A
-      // refresh snapshots the generation before its network call, so this bump
-      // makes its assertWritable() fail and stops it overwriting the freshly
-      // signed-in credentials with a stale rotated grant. signOut uses the same
-      // generation and keeps its own bump.
-      credentialGeneration += 1;
+      // Invalidate an in-flight refresh for THIS provider ONLY before committing
+      // the new grant. A refresh snapshots its provider's generation before its
+      // network call, so bumping just the signed-in provider stops a stale
+      // rotated grant from overwriting the fresh credentials without touching a
+      // different provider's legitimate in-flight refresh. signOut bumps every
+      // provider because it deletes every credential file.
+      bumpGeneration(defaultProviderId);
       // A refresh that already cleared assertWritable can still be inside its
-      // disk write when the bump happens. Settle every in-flight refresh before
-      // writing so none can land after this commit and overwrite the new grant.
-      await Promise.allSettled([...refreshPromises.values()]);
+      // disk write when the bump happens. Settle this provider's in-flight
+      // refresh before writing so none can land after this commit and overwrite
+      // the new grant. Other providers' refreshes are left alone.
+      const pendingHere = refreshPromises.get(defaultProviderId);
+      if (pendingHere) await Promise.allSettled([pendingHere]);
       if (signingOut) throw new CompanionError('not_connected');
       // Credentials go to the SAME provider-scoped file every reader uses.
       // With an extensible registry the default provider may be providerIds[0]
       // instead of `chatgpt`, so a hardcoded connection.json would be orphaned.
       await storage.set(connectionFileFor(defaultProviderId), connection);
-      await storage.delete(REGISTRATION_FILE);
-      // A fresh sign-in replaces the grant at the provider, so every rotated
-      // token tracked from the previous session is obsolete. Leave it tracked
-      // and a later signOut() would treat it as a live grant and could report
-      // remoteRevoked:false when its revoke fails. Clear only AFTER the new
-      // connection is committed so a failed sign-in cannot discard a still-live
-      // rotated grant that signOut must revoke.
-      rotatedGrants.clear();
+      // Keep the client mapping AND the fresh ID token on disk. signOut deletes
+      // only the credential files; the next sign-in then reauthorizes this same
+      // client with id_token_hint instead of registering a new one.
+      await storage.set(REGISTRATION_FILE, {
+        ...retained,
+        clientId: callback.clientId,
+        ...(tokens.idToken ? { idToken: tokens.idToken } : {}),
+      });
+      // A fresh sign-in replaces the grant at THIS provider, so its previously
+      // rotated token is obsolete. Leave it tracked and a later signOut() would
+      // treat it as a live grant and could report remoteRevoked:false when its
+      // revoke fails. Delete only this provider's entry AFTER the new connection
+      // is committed so a failed sign-in cannot discard a still-live rotated
+      // grant, and other providers' tracked grants are never discarded.
+      rotatedGrants.delete(defaultProviderId);
       return { connected: true, ...(identity.email ? { email: identity.email } : {}), ...(model ? { model } : {}) };
     } finally {
       listener.close();
@@ -2229,10 +2340,12 @@ export function createCompanion(options = {}) {
 
   async function signOut() {
     // Invalidate every in-flight refresh before touching disk. Each refresh
-    // snapshots the generation, so this bump plus the flag makes it skip all of
-    // its pending writes and reject its caller instead of returning a token.
+    // snapshots its provider's generation, so this bump plus the flag makes it
+    // skip all pending writes and reject its caller instead of returning a
+    // token. Unlike a sign-in, signOut removes every provider's credentials, so
+    // every provider's generation is bumped here.
     signingOut = true;
-    credentialGeneration += 1;
+    for (const id of providerIds) bumpGeneration(id);
     try {
       // Coalesce: a refresh that already spent the rotating token must settle
       // BEFORE deletion, otherwise its write could land after the files are
@@ -2252,6 +2365,17 @@ export function createCompanion(options = {}) {
       // revoked just like a connected one instead of being silently orphaned.
       for (const id of providerIds) {
         const conn = await readConnectionRaw(id);
+        // The issued client mapping and the last ID token are NOT credentials:
+        // retain them for the default provider so the next sign-in reauthorizes
+        // the SAME client with id_token_hint instead of registering a new one.
+        if (id === defaultProviderId && typeof conn?.clientId === 'string') {
+          const registration = await storage.get(REGISTRATION_FILE);
+          await storage.set(REGISTRATION_FILE, {
+            ...(isObject(registration) ? registration : {}),
+            clientId: conn.clientId,
+            ...(typeof conn.idToken === 'string' && conn.idToken ? { idToken: conn.idToken } : {}),
+          });
+        }
         const revocable = (conn?.status === 'connected' || conn?.status === 'requires_reauth') &&
           typeof conn.refreshToken === 'string' && !!conn.refreshToken &&
           typeof conn.clientId === 'string' && !!conn.clientId;
@@ -2296,7 +2420,8 @@ export function createCompanion(options = {}) {
         if (liveFailures > 0) remoteRevoked = false;
         await storage.delete(connectionFileFor(id));
       }
-      await storage.delete(REGISTRATION_FILE);
+      // registration.json is deliberately NOT deleted: it is the retained
+      // client mapping (plus reauthorization hint), not a credential.
       return { remoteRevoked: hadRemoteSession && remoteRevoked, hadRemoteSession };
     } finally {
       signingOut = false;

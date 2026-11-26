@@ -6611,3 +6611,219 @@ test('hunt10 5: Disable inside the swallowed final-click window strands no draft
   h.api.scan();
   assert.equal(h.requests.length, 2, 'the next message replies after re-Enable');
 });
+
+// ---------------------------------------------------------------------------
+// Hunt 11: an own-draft block must not swallow a genuinely new incoming row;
+// a single companion-busy (429) seed retry must hold the generation gate.
+// ---------------------------------------------------------------------------
+
+test('hunt11 1: an incoming row inside a swallowed final-click window is answered once after the monitor clears our draft', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H11A`, 'selam'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'the first message started a generation');
+
+  h.api.dom.clickElement = () => { /* the final Send click is swallowed */ };
+  complete(h.requests[0], 'Selam!');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, 'Selam!', 'our exact draft is retained by the monitor');
+  assert.equal(h.api.state.postSendDraft && h.api.state.postSendDraft.text, 'Selam!');
+
+  // A verified new message arrives from the other person while our own exact
+  // draft still holds the composer (blocked by draft-in-composer).
+  const lateId = `false_${h.jid}_H11B`;
+  h.fixture.rows.push(freshRow(h.jid, lateId, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'no reply starts while our own draft blocks the composer');
+  assert.equal(h.api.state.pendingVerification.has(lateId), true,
+    'the new row is remembered for the post-cleanup pass');
+  assert.equal(h.api.state.processed.has(lateId), false,
+    'an own-draft block must not rebaseline a new incoming row');
+
+  // Let the bounded monitor deadline clear our draft.
+  const nowMs = Date.now() + 2000;
+  const RealDate = Date;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i++) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.fixture.composerText, '', 'the unconsumed own draft was cleared');
+  assert.equal(h.requests.length, 2, 'the deferred message is answered after cleanup');
+  assert.equal(payloadOf(h, 1).message, 'ikinci soru');
+  assert.equal(h.requests.some((r) => JSON.parse(r.details.data).message === 'Selam!'), false,
+    'our own draft is never answered');
+
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the deferred row is answered exactly once');
+});
+
+test('hunt11 2: a genuine user-typing block still rebaselines and drops new rows', () => {
+  const h = makeHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.api.state.userTyping = true;
+  h.fixture.composerText = 'kullanici yaziyor';
+  const id = `false_${h.jid}_H11T`;
+  h.fixture.rows.push(freshRow(h.jid, id, 'bu mesaj kacirilir'));
+  h.api.scan();
+  assert.equal(h.api.state.processed.has(id), true, 'genuine typing rebaselines the row');
+  assert.equal(h.api.state.pendingVerification.has(id), false, 'no deferred verification for typing');
+  assert.equal(h.requests.length, 0, 'the row is dropped');
+
+  h.api.state.userTyping = false;
+  h.fixture.composerText = '';
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'clearing typing never catches up dropped history');
+});
+
+test('hunt11 3: a genuine (non-own) draft is still rebaselined', () => {
+  const h = makeHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.composerText = 'kullanici taslagi'; // never one of our retained texts
+  const id = `false_${h.jid}_H11D`;
+  h.fixture.rows.push(freshRow(h.jid, id, 'yeni mesaj'));
+  h.api.scan();
+  assert.equal(h.api.state.processed.has(id), true, 'a user draft rebaselines the row');
+  assert.equal(h.api.state.pendingVerification.has(id), false, 'no deferred verification');
+  assert.equal(h.requests.length, 0, 'a user draft drops the row');
+});
+
+test('hunt11 4: one bounded 429 seed retry holds the gate, then seeded context reaches generation', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1, 'the first Enable posts one seed');
+
+  h.seedRequests[0].onload({ status: 429, responseText: '{"error":"companion busy"}' });
+  assert.equal(h.api.state.seedPending, true, 'the busy seed gate stays closed during the retry');
+  assert.equal(h.seedRequests.length, 1, 'no immediate second POST');
+  const retry = timers.ids().find((id) => timers.delayOf(id) >= 250 && timers.delayOf(id) <= 500);
+  assert.ok(retry, 'exactly one short busy retry is scheduled');
+
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H11S1`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'generation waits for the retried seed');
+
+  assert.equal(timers.fire(retry), true, 'the busy retry fires once');
+  assert.equal(h.seedRequests.length, 2, 'the retry posts exactly one replacement seed');
+  completeSeed(h, 200, '{"ok":true}');
+  assert.equal(h.api.state.seedPending, false, 'the gate opens after the successful retry');
+  assert.equal(h.requests.length, 1, 'the waiting generation resumes');
+  assert.equal(payloadOf(h, 0).conversationId, TEST_UUID);
+  assert.equal(payloadOf(h, 0).message, 'naber?');
+});
+
+test('hunt11 5: persistent 429 keeps queued catch-up replies and reports a safe busy status', () => {
+  const timers = makeFakeTimers();
+  const jid = '14155550100@c.us';
+  const tailId = `false_${jid}_H11TAIL`;
+  const rows = [
+    makeRow(jid, `false_${jid}_H11SEED`, { text: 'once', incoming: true, timeISO: isoAgo(3600000) }),
+    makeRow(jid, tailId, { text: 'son mesaj', incoming: true, timeISO: isoAgo(3600000) })
+  ];
+  const h = makeHarness({ timers, rows, autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  h.api.setRespondToLast(true);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1);
+  assert.equal(h.requests.length, 0, 'catch-up waits behind the seed gate');
+  assert.equal(h.api.state.queue.length, 1, 'the catch-up row is queued before any 429');
+
+  h.seedRequests[0].onload({ status: 429, responseText: '{"error":"busy"}' });
+  const retry = timers.ids().find((id) => timers.delayOf(id) >= 250 && timers.delayOf(id) <= 500);
+  assert.ok(retry, 'one busy retry was scheduled');
+
+  // A real message arriving during the busy window is queued too, never lost.
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H11S2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.api.state.queue.length, 2, 'both rows wait behind the busy gate');
+  assert.equal(h.requests.length, 0, 'no reply starts while the companion is busy');
+
+  timers.fire(retry);
+  assert.equal(h.seedRequests.length, 2, 'the single retry was posted');
+  h.seedRequests[1].onload({ status: 429, responseText: '{"error":"still busy"}' });
+  assert.equal(h.api.state.seedPending, false, 'the gate opens after the final busy failure');
+  assert.match(h.api.state.contextStatus, /busy/i, 'a clear busy status is published');
+  assert.equal(h.api.state.seededConversations.has(TEST_UUID), false, 'no success marker was recorded');
+
+  // No third automatic retry; a later Enable may retry like any other failure.
+  assert.equal(h.seedRequests.length, 2, 'no further automatic seed attempts');
+
+  // Fail-soft parity with any other seed failure: already-queued rows still
+  // reply, and none is silently dropped just because the seed stayed busy.
+  assert.equal(h.requests.length, 1, 'the already-queued catch-up row is still answered');
+  assert.equal(payloadOf(h, 0).message, 'son mesaj', 'the catch-up row was not dropped');
+  complete(h.requests[0], 'Tamam');
+  assert.equal(h.requests.length, 2, 'the row queued during the busy window is answered too');
+  assert.equal(payloadOf(h, 1).message, 'ikinci soru');
+});
+
+test('hunt11 6: a stalled 429 retry has its own timeout and unblocks generation', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.seedRequests[0].onload({ status: 429, responseText: '{"error":"busy"}' });
+  const retry = timers.ids().find((id) => timers.delayOf(id) >= 250 && timers.delayOf(id) <= 500);
+  assert.ok(retry);
+
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H11STALL`, 'naber?'));
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'the gate still holds through the retry');
+
+  timers.fire(retry);
+  assert.equal(h.seedRequests.length, 2, 'the retry POST was armed');
+  assert.equal(h.seedRequests[1].details.timeout, 20000, 'the retry POST carries the timeout');
+  assert.equal(h.seedRequests[1].aborted, false);
+  const timeoutTimer = timers.ids().find((id) => timers.delayOf(id) === 20000);
+  assert.ok(timeoutTimer, 'the retry POST has a live abort/timeout guard');
+
+  timers.fire(timeoutTimer);
+  assert.equal(h.seedRequests[1].aborted, true, 'the stalled retry was aborted');
+  assert.equal(h.api.state.seedPending, false, 'the gate opened, no permanent stall');
+  assert.match(h.api.state.contextStatus, /Context unavailable/);
+  assert.equal(h.requests.length, 1, 'the waiting message is generated after the timeout');
+  assert.equal(payloadOf(h, 0).message, 'naber?');
+});
+
+test('hunt11 7: cancel during the 429 retry suppresses the pending retry and aborts a posted one', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.seedRequests[0].onload({ status: 429, responseText: '{"error":"busy"}' });
+  const retry = timers.ids().find((id) => timers.delayOf(id) >= 250 && timers.delayOf(id) <= 500);
+  assert.ok(retry);
+
+  // Cancel while the retry timer is still pending: it must never post.
+  assert.equal(h.api.disable(), true);
+  assert.equal(h.api.state.seedPending, false);
+  for (const id of timers.ids().slice()) timers.fire(id);
+  assert.equal(h.seedRequests.length, 1, 'no retry POST landed after cancel');
+
+  // A posted retry must be abortable through state.seedRequest.
+  const fresh = makeHarness({ timers: makeFakeTimers(), autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(fresh);
+  assert.equal(fresh.api.enable(), true);
+  fresh.seedRequests[0].onload({ status: 429, responseText: '{"error":"busy"}' });
+  const retry2 = fresh.timers.ids().find((id) => fresh.timers.delayOf(id) >= 250 && fresh.timers.delayOf(id) <= 500);
+  assert.ok(retry2);
+  fresh.timers.fire(retry2);
+  assert.equal(fresh.seedRequests.length, 2, 'the retry POST is in flight');
+  assert.equal(fresh.api.disable(), true);
+  assert.equal(fresh.seedRequests[1].aborted, true, 'cancel aborts the retry POST itself');
+  assert.equal(fresh.api.state.seedPending, false);
+});

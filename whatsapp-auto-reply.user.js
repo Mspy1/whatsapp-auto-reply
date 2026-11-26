@@ -141,6 +141,13 @@
   // starting at finishPending(), never for the whole page load.
   var OWN_TEXT_GRACE_MS = 1500;
   var MAX_RECENT_OWN_TEXTS = 32;
+  // /session/seed takes the companion's inference lock. A concurrent /reply can
+  // make it answer 429; retry exactly once after a short delay, never any other
+  // status. The seed gate stays closed so generation cannot start on empty/stale
+  // context while the retry is pending; a still-busy retry fails soft like any
+  // other seed failure (queued replies still run) with a specific status.
+  var SEED_BUSY_RETRY_MS = 350;
+  var SEED_BUSY_STATUS = 'Context unavailable (companion busy); using current memory';
   // Activation context: at most 12 messages TOTAL across both directions.
   var MAX_SEED_MESSAGES = 12;
   var MAX_SEED_TEXT_CHARS = 1000;
@@ -1723,6 +1730,49 @@
     return '';
   }
 
+  // A draft in the composer is OURS only while its exact text is still owned by
+  // a bounded Send/confirm window or the short post-finish grace. Genuine user
+  // typing and unrelated drafts keep the documented fail-closed behaviour:
+  // scan() rebaselines the rows and never catches them up.
+  function isOwnDraftBlock() {
+    if (inferenceBlockReason() !== 'draft-in-composer') return false;
+    var text = api.dom.getComposerText().trim();
+    if (!text) return false;
+    var owned = state.postSendDraft;
+    if (owned && typeof owned.text === 'string' && owned.text.trim() === text) return true;
+    var pending = state.pending;
+    if (pending) {
+      var drafts = pending.ownDrafts || [];
+      if (!drafts.length && typeof pending.ownDraft === 'string') drafts = [pending.ownDraft];
+      if (typeof pending.confirmDraft === 'string') drafts = drafts.concat([pending.confirmDraft]);
+      for (var i = 0; i < drafts.length; i += 1) {
+        if (typeof drafts[i] === 'string' && drafts[i].trim() === text) return true;
+      }
+    }
+    return isRecentOwnText(text); // bounded grace seeded by finishPending/cancelPending
+  }
+
+  // During our own draft the anchor is still trustworthy: park only rows that
+  // are genuinely new (not already baselined or handled) instead of declaring
+  // them history. pendingVerification is bounded and dedupes the later pass.
+  function deferOwnDraftRows(rows) {
+    for (var i = 0; i < rows.length; i += 1) {
+      var id = rows[i] && rows[i].id;
+      if (!id || state.processed.has(id) || state.baselineIds.indexOf(id) !== -1) continue;
+      rememberPendingVerification(id);
+    }
+  }
+
+  // Called ONLY from the own-draft cleanup paths, once our exact draft is gone.
+  // A later anchored scan processes the parked rows with processed/gapSeen
+  // dedupe intact, so each is answered at most once.
+  function rescanDeferredRows() {
+    if (!state.pendingVerification.size) return;
+    if (api.dom.getComposerText().trim()) return;
+    if (state.paused || !state.selectedKey) return;
+    scan();
+  }
+
   // -------------------------------------------------------------------------
   // Activation context (task 10)
   // Read the rendered tail once at Enable. Only plain-text rows with proven
@@ -1796,51 +1846,90 @@
     if (!messages.length) return;
     var token = ++state.seedToken;
     var settled = false;
+    var retried = false;
     var request = null;
-    var timer = null;
+    var timer = null; // current POST's TIMEOUT_MS abort guard
+    var retryTimer = null; // one bounded busy retry
     state.seedPending = true;
-    function finish(ok) {
+    function clearTimers() {
+      if (timer) { try { clearTimeout(timer); } catch (e) { /* noop */ } timer = null; }
+      if (retryTimer) { try { clearTimeout(retryTimer); } catch (e) { /* noop */ } retryTimer = null; }
+      state.seedTimer = null;
+    }
+    function finish(ok, status) {
       if (settled || token !== state.seedToken) return;
       settled = true;
       state.seedPending = false;
       state.seedRequest = null;
-      if (timer) { try { clearTimeout(timer); } catch (e) { /* noop */ } timer = null; }
-      state.seedTimer = null;
+      clearTimers();
       // Only a successful (2xx) seed is recorded. A failed/aborted attempt
       // leaves no marker so a later Enable can retry once the companion is
       // up or the secret is corrected. Success still stays one-shot per chat.
       if (ok && cid) state.seededConversations.add(cid);
-      // Fail soft: the bot stays enabled and the companion keeps its own memory.
-      if (!ok) state.contextStatus = SEED_STATUS;
+      // Fail soft: the bot stays enabled, the companion keeps its own memory,
+      // and ALREADY-QUEUED replies stay queued. Those rows are marked processed
+      // (catch-up/scan), so clearing the queue would drop them permanently.
+      // A busy seed only changes the reported status; it is not a cancel.
+      if (!ok) state.contextStatus = status || SEED_STATUS;
       render();
       pumpQueue(); // the first eligible generation may now start
     }
-    try {
-      request = GM_xmlhttpRequest({
-        method: 'POST',
-        url: SEED_URL,
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
-        data: JSON.stringify({ conversationId: cid, messages: messages }),
-        anonymous: true,
-        redirect: 'error',
-        timeout: TIMEOUT_MS,
-        onload: function (response) {
-          var status = response && response.status;
-          finish(typeof status === 'number' && status >= 200 && status < 300);
-        },
-        onerror: function () { finish(false); },
-        ontimeout: function () { finish(false); },
-        onabort: function () {}
-      });
-    } catch (e) { finish(false); return; }
-    if (settled) return; // a synchronous local response already finished it
-    state.seedRequest = request;
-    timer = setTimeout(function () {
+    function post() {
       if (settled || token !== state.seedToken) return;
-      try { if (request && request.abort) request.abort(); } catch (e) { /* noop */ }
-      finish(false);
-    }, TIMEOUT_MS);
-    state.seedTimer = timer;
+      var busyNow = false; // a synchronous 429 armed the retry inside onload
+      try {
+        request = GM_xmlhttpRequest({
+          method: 'POST',
+          url: SEED_URL,
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
+          data: JSON.stringify({ conversationId: cid, messages: messages }),
+          anonymous: true,
+          redirect: 'error',
+          timeout: TIMEOUT_MS,
+          onload: function (response) {
+            var status = response && response.status;
+            if (status === 429 && token === state.seedToken) {
+              if (!retried) {
+                // Exactly one bounded retry: the companion's inference lock is
+                // shared with /reply, so a concurrent generation may still be
+                // finishing. Keep seedPending true (gate closed) and clear the
+                // old request's timeout before arming the retry.
+                retried = true;
+                busyNow = true;
+                clearTimers();
+                state.seedRequest = null;
+                retryTimer = setTimeout(function () {
+                  if (settled || token !== state.seedToken) return;
+                  retryTimer = null;
+                  state.seedTimer = null;
+                  post();
+                }, SEED_BUSY_RETRY_MS);
+                state.seedTimer = retryTimer;
+                return;
+              }
+              finish(false, SEED_BUSY_STATUS); // still busy after the one retry
+              return;
+            }
+            finish(typeof status === 'number' && status >= 200 && status < 300);
+          },
+          onerror: function () { finish(false); },
+          ontimeout: function () { finish(false); },
+          onabort: function () {}
+        });
+      } catch (e) { finish(false); return; }
+      // Gate ONLY on settled: `retried` stays true for the retry POST, so
+      // skipping on it would leave that request with no state.seedRequest and
+      // no TIMEOUT_MS abort guard (a stalled retry would hang seedPending).
+      if (settled || busyNow) return; // a synchronous response already settled/armed
+      state.seedRequest = request;
+      timer = setTimeout(function () {
+        if (settled || token !== state.seedToken) return;
+        try { if (request && request.abort) request.abort(); } catch (e) { /* noop */ }
+        finish(false);
+      }, TIMEOUT_MS);
+      state.seedTimer = timer;
+    }
+    post();
     render();
   }
 
@@ -2641,6 +2730,9 @@
           state.pending.confirmDraft = '';
           state.pending.confirmEditable = null;
         }
+        // The composer is verified empty: rows parked behind our confirm draft
+        // can be re-checked now (no-op when nothing was deferred).
+        rescanDeferredRows();
         done();
         return;
       }
@@ -2677,6 +2769,7 @@
       if (state.postSendDraft !== owned) return;
       if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) {
         clearPostSendDraft(false); // consumed: nothing is owned any more
+        rescanDeferredRows(); // the post-send clear unblocked any parked rows
         return;
       }
       if (Date.now() >= deadline) {
@@ -2695,6 +2788,7 @@
         // Once our exact draft is gone, give the queued message its turn. The
         // guard in pumpQueue() makes a nested cleanup re-pump a no-op.
         if (cleared) pumpQueue();
+        rescanDeferredRows(); // deadline removed our exact draft; answer parked rows once
         return;
       }
       owned.timer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
@@ -3356,7 +3450,14 @@
     var blocked = inferenceBlockReason();
     if (blocked) {
       state.lastBlocked = reasonText(blocked);
-      markAndRebaseline(ids); // stale history is skipped, never answered later
+      if (blocked === 'draft-in-composer' && isOwnDraftBlock()) {
+        // Our own bounded Send/confirm/grace draft, not a user draft. Keep the
+        // anchor and park the newly rendered rows for the cleanup rescan; they
+        // are real incoming messages, not history seen during a genuine block.
+        deferOwnDraftRows(rows);
+      } else {
+        markAndRebaseline(ids); // stale history is skipped, never answered later
+      }
       render();
       return;
     }
