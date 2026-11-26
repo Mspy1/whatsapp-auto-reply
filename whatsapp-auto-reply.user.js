@@ -130,6 +130,10 @@
   // tight loop. Beyond the cap the dequeued item is dropped, not restored.
   var MAX_TRANSPORT_RETRIES = 2;
   var TRANSPORT_RETRY_DELAY_MS = 250;
+  // Bounded FIFO of our own inserted reply texts in this page load. It must
+  // outlive finishPending() so a late async `input` cannot look like user
+  // typing and block the monitorSentDraft re-pump.
+  var MAX_RECENT_OWN_TEXTS = 32;
   // Activation context: at most 12 messages TOTAL across both directions.
   var MAX_SEED_MESSAGES = 12;
   var MAX_SEED_TEXT_CHARS = 1000;
@@ -392,9 +396,10 @@
     // One bounded seed attempt per activation. A failure is reported once and
     // never retried by a later scan, message or generation.
     contextStatus: '',
-    // Opaque ids already seeded in THIS page load. /session/seed REPLACES the
-    // companion history, so a later Enable of the same chat must never replay
-    // the rendered tail over the replies learned since the first seed.
+    // Opaque ids seeded SUCCESSFULLY in THIS page load. /session/seed REPLACES
+    // the companion history, so a later Enable of the same chat must never
+    // replay the rendered tail over replies learned since the first seed.
+    // Failed/aborted/timeout seeds are NOT recorded: re-Enable may retry them.
     seededConversations: new Set(),
     seedPending: false,
     seedToken: 0,
@@ -421,6 +426,7 @@
     queue: [],
     queueOverflow: false,
     transportFailures: 0, // consecutive synchronous /reply transport throws
+    recentOwnTexts: new Set(), // bounded FIFO, survives finishPending for late async input
     epoch: 0, // generation/send cancellation only (never reused by batch windows)
     pending: null,
     sendWaitDeadline: 0,
@@ -1333,6 +1339,10 @@
     if (state.logOpen) { closeLogPanel(); return; }
     state.logOpen = true;
     els.logPanel.style.display = 'flex';
+    // A display:none scroll container reports scrollHeight 0 in real browsers,
+    // so renderLog()'s pin while hidden is meaningless. Re-pin now that the
+    // panel is visible, otherwise reopening shows the oldest entries.
+    renderLogScroll();
     if (els.logClearButton && els.logClearButton.focus) els.logClearButton.focus();
   }
   function renderLogScroll() {
@@ -1584,6 +1594,9 @@
 
   function cancelPending(reason) {
     state.epoch += 1;
+    // A cancellation is a clean slate: any earlier synchronous throw must not
+    // consume the retry budget of a later, unrelated incoming message.
+    state.transportFailures = 0;
     // Capture what was actually in flight BEFORE clearing it. Navigation,
     // pointer and observer no-ops must not evict real events from the bounded
     // 200-entry log just because they called the shared cancel path.
@@ -1694,7 +1707,6 @@
     var messages = seedMessages();
     // An empty seed REPLACES history with nothing; never post it.
     if (!messages.length) return;
-    state.seededConversations.add(cid);
     var token = ++state.seedToken;
     var settled = false;
     var request = null;
@@ -1707,6 +1719,10 @@
       state.seedRequest = null;
       if (timer) { try { clearTimeout(timer); } catch (e) { /* noop */ } timer = null; }
       state.seedTimer = null;
+      // Only a successful (2xx) seed is recorded. A failed/aborted attempt
+      // leaves no marker so a later Enable can retry once the companion is
+      // up or the secret is corrected. Success still stays one-shot per chat.
+      if (ok && cid) state.seededConversations.add(cid);
       // Fail soft: the bot stays enabled and the companion keeps its own memory.
       if (!ok) state.contextStatus = SEED_STATUS;
       render();
@@ -1721,7 +1737,10 @@
         anonymous: true,
         redirect: 'error',
         timeout: TIMEOUT_MS,
-        onload: function (response) { finish(!!response && response.status === 200); },
+        onload: function (response) {
+          var status = response && response.status;
+          finish(typeof status === 'number' && status >= 200 && status < 300);
+        },
         onerror: function () { finish(false); },
         ontimeout: function () { finish(false); },
         onabort: function () {}
@@ -1740,6 +1759,7 @@
 
   function enable() {
     clearTestState();
+    state.transportFailures = 0; // a fresh arming starts with an empty retry budget
     cancelPending('re-enabled');
     state.catchUpStatus = ''; // a fresh Enable never shows a stale catch-up line
     var id = resolveIdentity();
@@ -1816,6 +1836,7 @@
   // Disable replaces pause: abort pending work and clear the selection.
   function disable() {
     clearTestState();
+    state.transportFailures = 0; // disarming discards the stale retry count
     cancelSeed();
     cancelPending('disabled');
     state.paused = true;
@@ -2084,6 +2105,25 @@
     }
   }
 
+  // Own inserted texts are remembered for the whole page load (bounded FIFO)
+  // because finishPending() clears pending.ownDrafts before monitorSentDraft's
+  // re-pump, and a late Lexical `input` would otherwise look like user typing.
+  function rememberOwnText(text) {
+    if (typeof text !== 'string' || !text) return;
+    var set = state.recentOwnTexts;
+    if (set.has(text)) return;
+    set.add(text);
+    if (set.size > MAX_RECENT_OWN_TEXTS) set.delete(set.values().next().value);
+  }
+  function isRecentOwnText(text) {
+    if (!text || !state.recentOwnTexts) return false;
+    if (state.recentOwnTexts.has(text)) return true;
+    // A Lexical double insert commits the text twice as one string.
+    if (text.length % 2 !== 0) return false;
+    var half = text.slice(0, text.length / 2);
+    return half === text.slice(half.length) && state.recentOwnTexts.has(half);
+  }
+
   function notifyComposerActivity(value) {
     if (state.programmaticInsert) return;
     // An async Lexical commit can emit `input` AFTER programmaticInsert is
@@ -2091,6 +2131,10 @@
     // sequence ends, so a late commit for part N cannot cancel parts N+1..3.
     // Any other text is still real user typing and cancels immediately.
     var text = (typeof value === 'string') ? value.trim() : '';
+    if (text && isRecentOwnText(text)) {
+      render(); // late async commit of our own reply, even after finishPending
+      return;
+    }
     var ownTexts = state.pending && state.pending.ownDrafts;
     if (ownTexts && text) {
       for (var i = 0; i < ownTexts.length; i += 1) {
@@ -2249,6 +2293,9 @@
 
   function onCompanionError(token, reason) {
     if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
+    // Network/timeout errors are not synchronous throws; don't let an older
+    // throw's count starve a later message's retry budget.
+    state.transportFailures = 0;
     state.lastError = reason;
     logEvent('generation-error', reason);
     finishPending(reason);
@@ -2285,7 +2332,13 @@
         else api.dom.setElementText(editable, '');
         cleared = api.dom.getElementText(editable) === '';
       }
-      if (!cleared) state.lastError = 'draft-clearing-failed — manually discard';
+      if (!cleared) {
+        state.lastError = 'draft-clearing-failed — manually discard';
+      } else if (state.userTyping) {
+        // An exact own draft can never be user intent. Once removed the
+        // composer is empty again, so it must not block the next generation.
+        state.userTyping = false;
+      }
       return cleared;
     } finally {
       state.programmaticInsert = wasProgrammatic;
@@ -2572,6 +2625,7 @@
       // events from earlier parts must never look like user typing.
       if (!pending.ownDrafts) pending.ownDrafts = [];
       if (pending.ownDrafts.indexOf(part) === -1) pending.ownDrafts.push(part);
+      rememberOwnText(part); // survives finishPending for the late async input
       pending.ownDraft = part; // active draft, for exact cancel/epoch cleanup
       pending.draftEditable = editable;
       if (api.dom.setElementText(editable, part) === false) {
@@ -2635,6 +2689,10 @@
   function onCompanionResult(token, message, response) {
     if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
     stopTimer();
+    // Any HTTP response proves the /reply transport works. Reset before the
+    // 401/403, 5xx, other non-2xx and invalid-result branches return, so an
+    // older synchronous throw cannot eat a later message's retry budget.
+    state.transportFailures = 0;
 
     var context = verifyContext();
     if (!context.ok) { cancelPending(context.reason); return; }
@@ -2671,8 +2729,7 @@
     }
 
     // The transport worked and the companion answered: clear any stale error
-    // and the consecutive-failure count before the parts are handed to sendParts.
-    state.transportFailures = 0;
+    // before the parts are handed to sendParts.
     state.lastError = '';
     logEvent('reply-ok', Array.isArray(parsed && parsed.parts) ? String(parsed.parts.length) + ' part(s)' : '1 part');
     render();
@@ -3147,6 +3204,21 @@
     if (repeated) return; // trusted only, no key repeat for every other control
     // The restore badge lives outside the panel: its keys are never navigation.
     if (isRestoreBadgeTarget(target)) return;
+    // Escape is panel-owned even when focus sits in one of our form fields.
+    // Handle it BEFORE the field early-return: WhatsApp listens for Escape at
+    // the window too and would close the chat. F8/F9/E stay suppressed there.
+    if (event.key === 'Escape' && inPanel(target)) {
+      event.preventDefault();
+      if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+      if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
+        closeLogPanel();
+        return; // keep focus on the Log disclosure, do not blur it
+      }
+      if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
+      if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
+      if (target.blur) target.blur();
+      return;
+    }
     // Typing in a field never toggles or focuses the panel controls.
     if (isPanelFormTarget(target) || isEditableTarget(event) ||
         (target && /^(INPUT|TEXTAREA|SELECT)$/i.test(String(target.tag || target.tagName || '')))) return;
@@ -3166,19 +3238,6 @@
       if (eTag === 'BUTTON' || eTag === 'SELECT' || eTag === 'INPUT' || eTag === 'TEXTAREA') return;
       event.preventDefault();
       enable();
-    } else if (event.key === 'Escape' && inPanel(target)) {
-      // Our panel owns this Escape. WhatsApp listens for it too and would
-      // close the conversation (silently disarming the bot), so consume it at
-      // window-capture before any WhatsApp handler can observe it.
-      event.preventDefault();
-      if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
-      if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
-        closeLogPanel();
-        return; // keep focus on the Log disclosure, do not blur it
-      }
-      if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
-      if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
-      if (target.blur) target.blur();
     } else if (NAV_KEYS.indexOf(event.key) !== -1 && !inPanel(target) && !isEditableTarget(event)) {
       notifyNavigationIntent('keyboard-navigation');
     }

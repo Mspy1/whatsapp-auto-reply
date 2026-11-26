@@ -5031,3 +5031,250 @@ test('hunt3: Escape inside the log panel is consumed so WhatsApp cannot close th
   assert.equal(event.stopped, true, 'Escape cannot reach WhatsApp listeners');
   assert.equal(logPanel.style.display, 'none', 'log panel still closes');
 });
+
+// ---------------------------------------------------------------------------
+// hunt3-fix: five confirmed issues (TDD red first)
+// ---------------------------------------------------------------------------
+
+test('hunt3-fix 1: reopening the log re-pins to the newest entry (browser DOM)', () => {
+  const h = makeBrowserHarness({ gmValues: [['waar.pairingSecret', 'pair-secret-123']] });
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const logButton = panel.querySelectorAll('button').find((b) => b.textContent === 'Log');
+  const logPanel = panel.querySelectorAll('[class="waar-log"]')[0];
+  assert.ok(logPanel, 'log panel exists');
+  // Real browsers report scrollHeight 0 while the panel is display:none.
+  Object.defineProperty(logPanel, 'scrollHeight', {
+    configurable: true,
+    get() { return this.style.display === 'none' ? 0 : 5000; }
+  });
+
+  h.api.enable();
+  for (let i = 0; i < 12; i += 1) {
+    h.api.enqueueMessage(`naber-${i}`, h.api.state.conversationId, true, true);
+    h.api.cancelPending('navigation-intent');
+  }
+  assert.ok(h.api.state.logEntries.length > 12, 'several events were logged while hidden');
+  assert.equal(logPanel.style.display, 'none', 'the panel is still hidden');
+  assert.equal(logPanel.scrollTop, 0, 'a hidden panel has no measurable scroll height');
+
+  trustedClick(logButton);
+  assert.equal(logPanel.style.display, 'flex', 'the panel is now visible');
+  assert.equal(logPanel.scrollTop, 5000, 'reopening re-pins to the newest entry');
+});
+
+test('hunt3-fix 2: a failed seed is retried on re-Enable; a successful seed is not', () => {
+  const h = makeHarness({ autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1, 'first activation attempts a seed');
+  h.seedRequests[0].onload({ status: 401, responseText: 'unauthorized' });
+  assert.match(h.api.state.contextStatus, /Context unavailable/, 'failure is reported once');
+  assert.equal(h.api.state.seededConversations.size, 0, 'a failed seed leaves no marker');
+
+  h.api.disable();
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 2, 're-Enable retries after the companion/secret is fixed');
+  h.seedRequests[1].onload({ status: 200, responseText: '{"ok":true}' });
+  assert.equal(h.api.state.seededConversations.size, 1, 'a successful seed records the marker');
+
+  h.api.disable();
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 2, 'a third Enable does not replay the seeded history');
+});
+
+test('hunt3-fix 2b: timeout/aborted seeds are retried too', () => {
+  const h = makeHarness({ autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  h.api.enable();
+  assert.equal(h.seedRequests.length, 1);
+  h.seedRequests[0].ontimeout();
+  assert.equal(h.api.state.seededConversations.size, 0, 'a timeout leaves no marker');
+
+  h.api.disable();
+  h.api.enable();
+  assert.equal(h.seedRequests.length, 2, 'timeout is retried on the next Enable');
+  h.api.disable(); // aborts the in-flight seed: onabort never settles it
+  assert.equal(h.seedRequests[2 - 1].aborted, true);
+
+  h.api.enable();
+  assert.equal(h.seedRequests.length, 3, 'an aborted seed is retried as well');
+  h.seedRequests[2].onload({ status: 200, responseText: '{"ok":true}' });
+  assert.equal(h.api.state.seededConversations.size, 1);
+  h.api.disable();
+  h.api.enable();
+  assert.equal(h.seedRequests.length, 3, 'no re-seed after the successful retry');
+});
+
+test('hunt3-fix 3a: an HTTP error does not consume a later synchronous-throw retry budget', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const realGM = h.sandbox.GM_xmlhttpRequest;
+  let throwsLeft = 1;
+  h.sandbox.GM_xmlhttpRequest = (details) => {
+    if (throwsLeft > 0) { throwsLeft -= 1; throw new Error('blocked'); }
+    return realGM(details);
+  };
+
+  // First message: one synchronous throw, then a delayed retry that gets 503.
+  h.api.enqueueMessage('bir', h.api.state.conversationId, true, true);
+  assert.equal(h.api.state.transportFailures, 1);
+  assert.equal(timers.fire(timers.ids().find((id) => timers.delayOf(id) === 250)), true);
+  assert.equal(h.requests.length, 1, 'the retry posted a request');
+  h.requests[0].onload({ status: 503, responseText: 'down' });
+  assert.equal(h.api.state.transportFailures, 0, 'an HTTP error resets the stale count');
+
+  // A later genuine synchronous throw must still get the full two-retry budget.
+  throwsLeft = 1;
+  h.api.enqueueMessage('iki', h.api.state.conversationId, true, true);
+  assert.equal(h.api.state.transportFailures, 1);
+  assert.ok(timers.ids().some((id) => timers.delayOf(id) === 250), 'first retry still available');
+  assert.equal(timers.fire(timers.ids().find((id) => timers.delayOf(id) === 250)), true);
+  assert.equal(h.requests.length, 2, 'the retried message was sent, not dropped');
+  h.requests[1].onload({ status: 200, responseText: JSON.stringify({ reply: 'Tamam' }) });
+  assert.equal(h.api.state.transportFailures, 0);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+});
+
+test('hunt3-fix 3b: network/timeout/cancel/Enable/Disable reset the count; persistent throws still cap', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const realGM = h.sandbox.GM_xmlhttpRequest;
+  let throwNext = false;
+  h.sandbox.GM_xmlhttpRequest = (details) => {
+    if (throwNext) { throwNext = false; throw new Error('blocked'); }
+    return realGM(details);
+  };
+  const throwOnce = (label) => {
+    throwNext = true;
+    h.api.enqueueMessage(label, h.api.state.conversationId, true, true);
+    assert.equal(h.api.state.transportFailures, 1, `${label}: one throw counted`);
+    const retry = timers.ids().find((id) => timers.delayOf(id) === 250);
+    assert.ok(retry, `${label}: a bounded retry was scheduled`);
+    assert.equal(timers.fire(retry), true);
+  };
+
+  throwOnce('a');
+  h.requests[0].onerror();
+  assert.equal(h.api.state.transportFailures, 0, 'network error resets');
+
+  throwOnce('b');
+  h.requests[1].ontimeout();
+  assert.equal(h.api.state.transportFailures, 0, 'timeout resets');
+
+  throwOnce('c');
+  h.api.cancelPending('navigation-intent');
+  assert.equal(h.api.state.transportFailures, 0, 'cancellation resets');
+
+  throwOnce('d');
+  h.api.disable();
+  assert.equal(h.api.state.transportFailures, 0, 'Disable resets');
+  h.api.enable();
+  assert.equal(h.api.state.transportFailures, 0, 'Enable resets');
+
+  // Persistent synchronous throws remain bounded and end in a clear error.
+  h.sandbox.GM_xmlhttpRequest = () => { throw new Error('blocked'); };
+  h.api.enqueueMessage('stuck', h.api.state.conversationId, true, true);
+  let rounds = 0;
+  for (;;) {
+    const next = timers.ids().find((id) => timers.delayOf(id) === 250);
+    if (!next) break;
+    assert.equal(timers.fire(next), true);
+    rounds += 1;
+    assert.ok(rounds <= 5, 'the retry loop is bounded');
+  }
+  assert.equal(h.api.state.transportFailures, 3, 'the counter stops at cap + 1');
+  assert.equal(h.api.state.queue.length, 0, 'the message is dropped at the cap');
+  assert.equal(h.api.state.lastError, 'companion-unavailable', 'a clear error status is set');
+});
+
+test('hunt3-fix 4: Escape in a panel form field is consumed before WhatsApp sees it', () => {
+  const h = makeBrowserHarness({ gmValues: [['waar.pairingSecret', 'pair-secret-123']] });
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const secretInput = panel.querySelectorAll('input')[0];
+  const modelSelect = panel.querySelectorAll('select')[0];
+  assert.ok(secretInput && modelSelect, 'the pairing-secret input and a select exist');
+  const escape = (target) => ({
+    key: 'Escape', repeat: false, isTrusted: true, target,
+    preventDefault() { this.prevented = true; },
+    stopImmediatePropagation() { this.stopped = true; }
+  });
+  const cancelReason = h.api.state.lastCancelReason;
+
+  for (const target of [secretInput, modelSelect]) {
+    const event = escape(target);
+    h.api.deliverKey(event);
+    assert.equal(event.prevented, true, `Escape default is consumed in ${target.tag}`);
+    assert.equal(event.stopped, true, `Escape cannot reach WhatsApp from ${target.tag}`);
+  }
+  assert.equal(h.api.state.lastCancelReason, cancelReason, 'the chat/navigation state is untouched');
+  assert.equal(h.api.state.paused, true, 'Escape does not arm or pause the bot');
+  assert.equal(h.requests.length, 0, 'no generation was triggered by Escape');
+
+  // F8/F9/E must still be suppressed inside form fields.
+  const f8 = { key: 'F8', isTrusted: true, target: secretInput, preventDefault() { this.prevented = true; } };
+  h.api.deliverKey(f8);
+  assert.equal(h.api.state.paused, true, 'F8 remains suppressed in a field');
+  assert.equal(f8.prevented, undefined, 'F8 is not consumed in a field');
+});
+
+test('hunt3-fix 5: late exact-text input after a swallowed final click still pumps the queue', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_LF1`, 'selam'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_LF2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.api.state.queue.length, 1, 'a follow-up is queued');
+
+  const originalClick = h.api.dom.clickElement;
+  let clicks = 0;
+  h.api.dom.clickElement = (el) => {
+    clicks += 1;
+    if (clicks === 1) originalClick(el); // part 1 confirmed; final part swallowed
+  };
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  const gap = timers.ids().find((id) => timers.delayOf(id) >= GAP_MIN && timers.delayOf(id) <= GAP_MAX);
+  assert.ok(gap, 'the inter-part gap timer exists');
+  assert.equal(timers.fire(gap), true);
+  assert.equal(h.fixture.composerText, 'İki', 'the swallowed click left our exact draft');
+  assert.equal(h.api.state.pending, null, 'finishPending cleared the pending object');
+
+  // A late Lexical commit arrives AFTER finishPending, when pending.ownDrafts
+  // is no longer reachable. It must not look like user typing.
+  h.api.notifyComposerActivity('İki');
+  assert.equal(h.api.state.userTyping, false, 'late exact own text is not user typing');
+  assert.equal(h.api.state.lastCancelReason, '', 'no user-typing cancellation');
+
+  const RealDate = Date;
+  const nowMs = Date.now() + 2000;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i += 1) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.fixture.composerText, '', 'the exact own draft was cleared');
+  assert.equal(h.requests.length, 2, 'the queued follow-up was still generated');
+  assert.equal(JSON.parse(h.requests[1].details.data).message, 'ikinci soru');
+
+  // Genuine user typing still blocks a generation.
+  const typed = makeHarness();
+  configure(typed);
+  typed.api.enable();
+  armFreshness(typed);
+  typed.api.enqueueMessage('selam', typed.api.state.conversationId, true, true);
+  typed.api.notifyComposerActivity('ben yazıyorum');
+  assert.equal(typed.api.state.userTyping, true, 'real typing is still user typing');
+  assert.equal(typed.api.state.pending, null, 'real typing still cancels the pending generation');
+});
