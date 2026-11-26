@@ -1635,7 +1635,11 @@
     return !!current;
   }
 
-  function cancelPending(reason) {
+  // `keepBatch` is only for settings changes: they stop an in-flight reply but
+  // must not drop an open batch window whose texts are still owed one reply.
+  // Chat switch, typing, disable and identity failure use the default path and
+  // still discard the whole buffer.
+  function cancelPending(reason, keepBatch) {
     state.epoch += 1;
     // A cancellation is a clean slate: any earlier synchronous throw must not
     // consume the retry budget of a later, unrelated incoming message.
@@ -1643,7 +1647,7 @@
     // Capture what was actually in flight BEFORE clearing it. Navigation,
     // pointer and observer no-ops must not evict real events from the bounded
     // 200-entry log just because they called the shared cancel path.
-    var hadBatch = discardBatch();
+    var hadBatch = keepBatch === true ? false : discardBatch();
     var hadTestRow = removeTestRow(state.testRowId ? 'Test message cancelled' : '');
     var pending = state.pending;
     var hadQueue = state.queue.length > 0;
@@ -1802,6 +1806,11 @@
 
   function enable() {
     clearTestState();
+    // A second Enable while already armed must not leave an older /session/seed
+    // POST in flight: its late success could overwrite the newer context tail.
+    // cancelSeed() only aborts the attempt; a previously successful marker in
+    // seededConversations is preserved, so history stays one-shot per chat.
+    cancelSeed();
     state.transportFailures = 0; // a fresh arming starts with an empty retry budget
     cancelPending('re-enabled');
     state.catchUpStatus = ''; // a fresh Enable never shows a stale catch-up line
@@ -1934,7 +1943,15 @@
       return false;
     }
     gmSet(BATCH_DELAY_KEY, seconds);
-    discardBatch();
+    // A saved delay must not silently drop an open window. Re-arm the buffer
+    // with the new delay so every incoming text is still generated, once.
+    if (state.batch) {
+      if (state.batch.timer) {
+        try { clearTimeout(state.batch.timer); } catch (e) { /* noop */ }
+      }
+      var batchToken = state.batch.token;
+      state.batch.timer = setTimeout(function () { flushBatch(batchToken); }, seconds * 1000);
+    }
     state.batchDelaySeconds = seconds;
     state.lastError = '';
     syncSettingsFields();
@@ -1952,7 +1969,10 @@
       return false;
     }
     gmSet(SPLIT_COUNT_KEY, parts);
-    cancelPending('split-count-changed');
+    // A parts change stops generation, but a settings save may have just
+    // re-armed an open batch in setBatchDelay(). Keep that window: discarding
+    // it here would lose every buffered text in the user-facing Save path.
+    cancelPending('split-count-changed', true);
     state.splitCount = parts;
     state.lastError = '';
     syncSettingsFields();
@@ -1997,9 +2017,11 @@
       state.modelsUnavailable = false;
       state.modelsError = '';
       fetchModels();
-      syncSubPanelControls();
-      render();
     }
+    // Always re-sync: clearing the secret must disable stale model/effort
+    // controls, even when the disclosure is closed at the time.
+    syncSubPanelControls();
+    render();
     return !!saved;
   }
 
@@ -2628,11 +2650,14 @@
         if (typeof onSent === 'function') {
           onSent();
         } else {
+          // Capture before removeTestRow() clears the marker so a revived path
+          // can still turn an optimistic success into a mapped failure.
+          var wasTest = !!state.testRowId;
           state.pending = null;
           removeTestRow('Test message sent');
           render();
           pumpQueue();
-          monitorSentDraft(token, editable, reply);
+          monitorSentDraft(token, editable, reply, wasTest);
         }
         return;
       }
@@ -3424,6 +3449,9 @@
     } else if (event.key === 'F9') {
       if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
+      // A minimized panel is display:none, so a real browser refuses focus.
+      // Restore it first; the already-restored path stays a focus-only gesture.
+      if (state.minimized) restorePanel();
       if (els.enableButton && els.enableButton.focus) els.enableButton.focus();
     } else if ((event.key === 'e' || event.key === 'E') && (inPanel(target) || badgeTarget)) {
       // Same modifier discipline as F8/F9: a shortcut with a modifier belongs

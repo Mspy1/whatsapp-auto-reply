@@ -5829,3 +5829,157 @@ test('hunt5 5b: an exact doubled string typed after the grace window still cance
   assert.match(h.api.state.lastCancelReason, /user-typing/);
   assert.equal(h.api.state.pending, null, 'the new generation was cancelled');
 });
+
+// ---------------------------------------------------------------------------
+// hunt7: settings/activation/keyboard regressions found on main 5830386.
+// ---------------------------------------------------------------------------
+
+test('hunt7 1: changing the batch delay keeps buffered texts and generates them exactly once', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({
+    timers,
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H7B1`, 'bir'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H7B2`, 'iki'));
+  h.api.scan();
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['bir', 'iki']);
+  const oldTimer = batchTimer(timers);
+
+  assert.equal(h.api.setBatchDelay(30), true);
+  assert.equal(h.requests.length, 0, 'no POST just because a setting changed');
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['bir', 'iki'], 'buffered texts survive the delay change');
+  assert.equal(timers.fire(oldTimer), false, 'the stale 60s window no longer fires');
+  const newTimer = timers.ids().find((id) => timers.delayOf(id) === 30000);
+  assert.ok(newTimer, 'the buffer is re-armed with the newly saved delay');
+  assert.equal(timers.fire(newTimer), true);
+  assert.equal(h.requests.length, 1, 'exactly one /reply POST for the buffered texts');
+  assert.deepEqual(payloadOf(h).messages, ['bir', 'iki']);
+  assert.equal(h.api.state.batch, null, 'the re-armed window is cleared after flush');
+});
+
+test('hunt7 2: a second Enable aborts the in-flight seed so only the newest POST can land', () => {
+  const h = makeHarness({ autoSeed: false, crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1, 'the first Enable starts a seed');
+  const first = h.seedRequests[0];
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H7SEED2`, 'yeni mesaj'));
+  assert.equal(h.api.enable(), true, 'a second Enable while already armed');
+  assert.equal(h.seedRequests.length, 2, 'the second Enable posts one replacement seed');
+  assert.equal(first.aborted, true, 'the older seed was aborted');
+  assert.equal(h.seedRequests[1].aborted, false);
+  const newestBody = JSON.parse(h.seedRequests[1].details.data);
+  assert.ok(newestBody.messages.some((m) => m.text === 'yeni mesaj'), 'the newest seed carries the current tail');
+
+  // A real browser may still deliver the abandoned request's success callback.
+  first.onload({ status: 200, responseText: '{"ok":true}' });
+  assert.equal(h.api.state.seededConversations.size, 0, 'a stale seed cannot claim the one-shot marker');
+
+  completeSeed(h);
+  assert.equal(h.api.state.seededConversations.size, 1, 'only the newest seed lands');
+  assert.doesNotMatch(h.api.state.contextStatus, /Context unavailable/);
+});
+
+test('hunt7 3: F9 restores a minimized panel before focusing Enable (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const enableButton = panelButton(h, 'Enable for this contact');
+  h.api.minimizePanel();
+  assert.equal(h.api.state.minimized, true);
+  assert.equal(panel.style.display, 'none');
+  enableButton.focused = false;
+
+  const event = keyFor('F9', badgeButton(h));
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true);
+  assert.equal(h.api.state.minimized, false, 'F9 restores the panel first');
+  assert.equal(panel.style.display, '', 'the panel is visible again');
+  assert.equal(enableButton.focused, true, 'Enable receives focus once the panel is visible');
+
+  // The already-restored behaviour is unchanged: focus only, no extra toggles.
+  enableButton.focused = false;
+  h.api.deliverKey(keyFor('F9', null));
+  assert.equal(enableButton.focused, true, 'plain F9 still focuses Enable');
+  assert.equal(h.api.state.minimized, false);
+});
+
+test('hunt7 4: clearing the pairing secret disables stale selects without fetching (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const [modelSelect, effortSelect] = panel.querySelectorAll('select');
+  h.api.setSecret('pair-secret-123');
+  h.api.openSubPanel();
+  completeModel(h, MODEL_CATALOG);
+  modelSelect.value = 'gpt-5';
+  modelSelect.dispatchEvent(new FakeEvent('change'));
+  assert.equal(modelSelect.disabled, false);
+  assert.equal(effortSelect.disabled, false, 'an effort list is usable while paired');
+  const fetches = h.modelRequests.length;
+  assert.ok(fetches > 0, 'a paired disclosure fetched the catalog');
+
+  assert.equal(h.api.setSecret(''), false, 'clearing the secret reports unpaired');
+  assert.equal(modelSelect.disabled, true, 'the model select disables with no secret');
+  assert.equal(effortSelect.disabled, true, 'the effort select disables with no secret');
+  assert.deepEqual(modelSelect.children.map((o) => o.value), ['']);
+  assert.equal(h.modelRequests.length, fetches, 'no catalog request for an empty secret');
+});
+
+test('hunt7 5: the dormant waitForSendControl branch forwards the self-test flag', () => {
+  const start = SOURCE.indexOf('function waitForSendControl(');
+  const end = SOURCE.indexOf('function watchFailedInsert(', start);
+  assert.ok(start >= 0 && end > start, 'the legacy send path is present');
+  const branch = SOURCE.slice(start, end);
+  assert.match(branch, /monitorSentDraft\([^)]*,\s*(?:!!state\.testRowId|wasTest)\s*\)/,
+    'the dormant branch must carry an isTest flag so it cannot publish a false success');
+});
+
+test('hunt7 6: Save settings preserves an open batch and flushes once under both new values (browser DOM)', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60], ['waar.splitCount', 1]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.addRow(`false_${h.jid}_H7UI1`, 'bir', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  h.addRow(`false_${h.jid}_H7UI2`, 'iki', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['bir', 'iki']);
+  const oldTimer = batchTimer(timers);
+
+  // Drive the real controls: saveSettings() calls setBatchDelay() AND
+  // setSplitCount() in sequence, so the batch must survive both setters.
+  trustedClick(panelButton(h, 'Ayarlar'));
+  const settings = settingsPanelOf(h);
+  const [delayInput, partsInput] = settings.querySelectorAll('input');
+  delayInput.value = '30';
+  partsInput.value = '3';
+  trustedClick(settings.querySelectorAll('button').find((b) => b.textContent === 'Save settings'));
+
+  assert.equal(h.gmValues.get('waar.batchDelaySeconds'), 30);
+  assert.equal(h.gmValues.get('waar.splitCount'), 3);
+  assert.equal(h.api.state.batchDelaySeconds, 30);
+  assert.equal(h.api.state.splitCount, 3);
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['bir', 'iki'], 'Save settings keeps the buffered texts');
+  assert.equal(timers.fire(oldTimer), false, 'the stale 60s window is gone');
+  const newTimer = timers.ids().find((id) => timers.delayOf(id) === 30000);
+  assert.ok(newTimer, 'a 30s window is armed by the UI save');
+  assert.equal(h.requests.length, 0, 'no POST before the new window elapses');
+
+  assert.equal(timers.fire(newTimer), true);
+  assert.equal(h.requests.length, 1, 'the buffered texts generate exactly once');
+  assert.deepEqual(payloadOf(h).messages, ['bir', 'iki']);
+  assert.equal(payloadOf(h).splitCount, 3, 'the newly saved parts count is on the wire');
+  assert.equal(h.api.state.batch, null, 'the flushed window is cleared');
+});

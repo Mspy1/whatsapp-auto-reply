@@ -3528,3 +3528,154 @@ describe('hunt5-fix: parseResponsesStream code-point cap + partial marker', () =
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// hunt7-fix: credential generation on sign-in, rotated-grant revocation on
+// sign-out, and request-signal threading for /reply effort validation.
+// ---------------------------------------------------------------------------
+describe('hunt7-fix: companion race and signal fixes', () => {
+  const H7_SECRET = 'h7'.padEnd(43, '7');
+
+  test('hunt7-fix 1: a concurrent sign-in survives an in-flight rotating refresh', async () => {
+    const base = connectedStorage();
+    const conn = await base.get('connection.json');
+    conn.expiresAt = Date.now() - 1000; // force a rotation on the /reply path
+    await base.set('connection.json', conn);
+
+    // Observe the exact moment sign-in commits its fresh grant: the generation
+    // must already be bumped so the gated refresh fails its writability gate.
+    let markWritten;
+    const written = new Promise((r) => { markWritten = r; });
+    const storage = {
+      ...base,
+      async set(name, value) {
+        await base.set(name, value);
+        if (name === 'connection.json' && value?.refreshToken === 'rt-fresh-signin') markWritten();
+      },
+    };
+
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const provider = fakeProvider({
+      async refreshToken() {
+        markStarted();
+        await gate;
+        return { accessToken: 'at-stale', refreshToken: 'rt-stale-rotated', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+      async exchangeCode() {
+        return { accessToken: 'at-fresh', refreshToken: 'rt-fresh-signin', idToken: 'it-fresh', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+    });
+    const companion = createCompanion({
+      port: 0, redirectPort: 0, pairingSecret: H7_SECRET, storage,
+      provider, browserOpener: callbackOpener(), log: () => {},
+    });
+    try {
+      await companion.start();
+      const post = raw(companion.address().port, {
+        headers: authHeader(H7_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      await started; // rotation is in flight with the old grant
+      const signin = companion.signIn();
+      await written; // sign-in has committed the new grant
+      release();
+      const [res, session] = await Promise.all([post, signin]);
+      assert.equal(session.connected, true);
+      assert.equal(res.status, 503, 'the stale refresh must not hand out a token after sign-in');
+      const stored = await storage.get('connection.json');
+      assert.equal(stored.refreshToken, 'rt-fresh-signin', 'the freshly signed-in grant survives');
+      assert.equal(stored.accessToken, 'at-fresh');
+      assert.notEqual(stored.refreshToken, 'rt-stale-rotated', 'the stale refresh cannot clobber the new grant');
+    } finally { await companion.stop(); }
+  });
+
+  test('hunt7-fix 2: signOut revokes the rotated grant obtained mid-refresh', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000;
+    await storage.set('connection.json', conn);
+
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const revoked = [];
+    const provider = fakeProvider({
+      async refreshToken() {
+        markStarted();
+        await gate;
+        return { accessToken: 'at2', refreshToken: 'rt-rotated-live', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+      async revoke({ refreshToken }) {
+        revoked.push(refreshToken);
+        // The pre-rotation token is already spent; the provider rejects it.
+        // Only the rotated token is still live and must revoke cleanly.
+        if (refreshToken === 'rt') throw new CompanionError('revocation_failed');
+        return true;
+      },
+    });
+    const companion = createCompanion({ port: 0, pairingSecret: H7_SECRET, storage, provider, log: () => {} });
+    try {
+      await companion.start();
+      const post = raw(companion.address().port, {
+        headers: authHeader(H7_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      await started;
+      const signout = companion.signOut();
+      release();
+      const [res, out] = await Promise.all([post, signout]);
+      assert.equal(res.status, 503);
+      assert.deepEqual(out, { remoteRevoked: true, hadRemoteSession: true },
+        'remoteRevoked reflects the still-live grant, not the spent token');
+      assert.ok(revoked.includes('rt-rotated-live'), 'the rotated live token is revoked');
+      assert.equal(await storage.get('connection.json'), null, 'no credential file remains');
+    } finally { await companion.stop(); }
+  });
+
+  test('hunt7-fix 3: an aborted /reply releases the inference slot held by catalog validation', async () => {
+    let catalogSignal;
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const catalogFetch = (_url, opts) => {
+      catalogSignal = opts.signal;
+      markStarted();
+      return new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    };
+    let streams = 0;
+    const companion = createCompanion({
+      port: 0, pairingSecret: H7_SECRET, storage: connectedStorage(),
+      provider: fakeProvider({
+        async listModels() { return [{ slug: 'test-model', displayName: 'Test' }]; },
+        async streamResponse(_token, _opts, { signal }) {
+          if (signal?.aborted) throw new CompanionError('cancelled'); // real adapter honors abort
+          streams += 1;
+          return 'ok';
+        },
+      }),
+      catalogFetch,
+      catalogTimeoutMs: 1000, // without the request signal the slot is held this long
+      limits: { ...LIMITS, maxPendingInference: 0 },
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const first = abortableRaw(p, authHeader(H7_SECRET), JSON.stringify({
+        message: 'hi', availability: 'free', model: 'test-model', effort: 'high',
+      }));
+      await started; // the single inference slot is held by the catalog fetch
+      first.req.destroy();
+      await wait(20);
+      assert.equal(catalogSignal.aborted, true, 'the catalog fetch receives the request abort signal');
+      const second = await raw(p, {
+        headers: authHeader(H7_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.equal(second.status, 200, 'the slot is released promptly after disconnect');
+      assert.equal(streams, 1, 'only the second, live request reaches inference');
+    } finally { await companion.stop(); }
+  });
+});

@@ -1490,12 +1490,17 @@ export function createCompanion(options = {}) {
   // replacing the grant while the network call was in flight.
   let signingOut = false;
   let credentialGeneration = 0;
+  // Rotation spends the stored refresh token at the provider immediately. If a
+  // signOut lands between the network call and the disk write, the rotated
+  // grant never reaches disk and signOut must still revoke it. Keep the latest
+  // rotated grant per provider (one entry each) so it can be revoked directly.
+  const rotatedGrants = new Map();
   // Cache per provider successful catalogs only. A failed fetch is NOT cached:
   // the next request retries, so a recovered catalog restores effort support.
   const catalogCache = new Map();
 
   // One place resolves a provider's catalog config. `signal` is optional:
-  // /reply has no request deadline here, while /models passes its own signal
+  // /models and the /reply effort path pass their own (combined) request signal
   // so a hanging catalog is bounded by the client and cannot pile up fetches.
   function catalogForProvider(providerId, signal) {
     const cat = providers[providerId]?.catalog ?? {};
@@ -1510,9 +1515,9 @@ export function createCompanion(options = {}) {
 
   // null == "catalog unavailable / no verified effort list" (distinct from []
   // == "verified: this model supports no efforts").
-  async function effortsFor(providerId, slug) {
+  async function effortsFor(providerId, slug, signal) {
     if (!catalogCache.has(providerId)) {
-      const models = await catalogForProvider(providerId);
+      const models = await catalogForProvider(providerId, signal);
       if (models === null) return null;
       catalogCache.set(providerId, models);
     }
@@ -1573,6 +1578,18 @@ export function createCompanion(options = {}) {
       refreshToken: conn.refreshToken,
       previousScopes: conn.scopes ?? [],
     });
+
+    // The provider has already spent conn.refreshToken and issued this one.
+    // Record it BEFORE the writability gate: a signOut that lands during the
+    // network call blocks the disk write below, leaving this grant as the only
+    // live session at the provider. One entry per provider keeps this bounded.
+    if (typeof rotated.refreshToken === 'string' && rotated.refreshToken) {
+      rotatedGrants.set(providerId, {
+        refreshToken: rotated.refreshToken,
+        clientId: conn.clientId,
+        spentToken: conn.refreshToken, // the token this rotation just consumed
+      });
+    }
 
     // The network call may have raced a signOut (which deletes the credential)
     // or a new sign-in (which replaces the grant). Re-read the stored connection
@@ -1710,7 +1727,7 @@ export function createCompanion(options = {}) {
       // An impossible level is a bad selection. A valid-but-unverified level
       // (unknown catalog slug) is different: it is dropped, not rejected.
       if (!EFFORT_SET.has(effort)) throw new CompanionError('invalid_model_selection');
-      const efforts = await effortsFor(selectedProvider, chosen);
+      const efforts = await effortsFor(selectedProvider, chosen, signal);
       if (efforts === null) {
         // Catalog unavailable: omit the unverified override and still infer.
         effectiveEffort = undefined;
@@ -2125,6 +2142,12 @@ export function createCompanion(options = {}) {
         ...(model ? { model } : {}),
         savedAt: new Date(nowMs()).toISOString(),
       };
+      // Invalidate any in-flight refresh BEFORE committing the new grant. A
+      // refresh snapshots the generation before its network call, so this bump
+      // makes its assertWritable() fail and stops it overwriting the freshly
+      // signed-in credentials with a stale rotated grant. signOut uses the same
+      // generation and keeps its own bump.
+      credentialGeneration += 1;
       // Credentials go to the SAME provider-scoped file every reader uses.
       // With an extensible registry the default provider may be providerIds[0]
       // instead of `chatgpt`, so a hardcoded connection.json would be orphaned.
@@ -2159,23 +2182,49 @@ export function createCompanion(options = {}) {
         const revocable = (conn?.status === 'connected' || conn?.status === 'requires_reauth') &&
           typeof conn.refreshToken === 'string' && !!conn.refreshToken &&
           typeof conn.clientId === 'string' && !!conn.clientId;
-        if (revocable) {
+        const diskToken = revocable ? conn.refreshToken : undefined;
+        const tracked = rotatedGrants.get(id);
+        // Revoke BOTH the on-disk grant and the most recently rotated grant.
+        // The latter may never have reached disk because signOut's writability
+        // gate discarded it. Dedupe by token: a fully persisted rotation leaves
+        // the same token in both places and must be revoked only once.
+        const candidates = [];
+        const seen = new Set();
+        const add = (token, clientId) => {
+          if (typeof token !== 'string' || !token || seen.has(token)) return;
+          seen.add(token);
+          candidates.push({ refreshToken: token, clientId });
+        };
+        add(diskToken, conn?.clientId);
+        if (tracked) add(tracked.refreshToken, tracked.clientId ?? conn?.clientId);
+        // The pre-rotation token is already spent; a provider may reject its
+        // revocation without meaning the live grant survived sign-out.
+        const spent = new Set(tracked?.spentToken ? [tracked.spentToken] : []);
+        let liveCount = 0;
+        let liveFailures = 0;
+        for (const { refreshToken, clientId } of candidates) {
           hadRemoteSession = true;
+          let ok = false;
           try {
-            if (await clientFor(id).revoke({ refreshToken: conn.refreshToken, clientId: conn.clientId }) !== true) {
-              remoteRevoked = false;
-            }
+            ok = await clientFor(id).revoke({ refreshToken, clientId }) === true;
           } catch {
             // Local removal always proceeds; the CLI reports what was confirmed.
-            remoteRevoked = false;
+          }
+          if (!spent.has(refreshToken)) {
+            liveCount += 1;
+            if (!ok) liveFailures += 1;
           }
         }
+        // remoteRevoked describes the still-live grant, not an already-spent
+        // token whose revocation may legitimately fail.
+        if (liveCount === 0 || liveFailures > 0) remoteRevoked = false;
         await storage.delete(connectionFileFor(id));
       }
       await storage.delete(REGISTRATION_FILE);
       return { remoteRevoked: hadRemoteSession && remoteRevoked, hadRemoteSession };
     } finally {
       signingOut = false;
+      rotatedGrants.clear();
     }
   }
 
