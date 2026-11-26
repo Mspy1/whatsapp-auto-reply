@@ -47,6 +47,7 @@ class El {
   getAttribute(key) {
     return Object.prototype.hasOwnProperty.call(this.attrs, key) ? this.attrs[key] : null;
   }
+  removeAttribute(key) { delete this.attrs[key]; if (key === 'class') this.className = ''; }
   appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
   removeChild(child) {
     const index = this.children.indexOf(child);
@@ -534,7 +535,7 @@ function makeBrowserHarness(options = {}) {
   vm.runInContext(RUNNABLE, sandbox, { filename: 'whatsapp-auto-reply.user.js' });
   if (!api) throw new Error('browser harness: no hook');
   return {
-    api, requests, modelRequests, seedRequests, gmValues, timers, body, head, main, header, title, infoButton, chatRow, stableTitle, previewTitle,
+    api, requests, modelRequests, seedRequests, gmValues, timers, body, head, main, header, title, infoButton, chatRow, chatList, stableTitle, previewTitle,
     sandbox,
     triggerObserver: () => browserObservers.slice().forEach((observer) => {
       if (observer.callback) observer.callback([]);
@@ -1839,7 +1840,7 @@ test('chat-list reorder with the same unique title never pauses a fresh message 
   assert.ok(button && button.clicks >= 1, 'the reply was actually sent');
 });
 
-test('duplicate sidebar titles fail closed and block sending (browser DOM)', () => {
+test('duplicate sidebar titles bind by the selected row; unbound duplicates fail closed (browser DOM)', () => {
   const h = makeBrowserHarness();
   configure(h);
   assert.equal(h.api.enable(), true);
@@ -1847,18 +1848,18 @@ test('duplicate sidebar titles fail closed and block sending (browser DOM)', () 
   const duplicate = new El('div', { role: 'row', 'data-testid': 'chat-row-DUP' });
   duplicate.appendChild(new El('span', { title: '+1 415 555 0100' }));
   chatList.appendChild(duplicate);
-  assert.equal(h.api.dom.getSidebarTitleProblem(), 'ambiguous-chat-list-rows');
-  h.api.detectTransition();
-  assert.equal(h.api.state.paused, true);
-  assert.match(h.api.state.lastError, /ambiguous/i);
-  h.api.enable();
-  assert.equal(h.api.state.paused, true, 'enable fails closed while ambiguous');
-  assert.match(h.api.state.lastError, /ambiguous/i);
-
+  assert.equal(h.api.dom.getSidebarTitleProblem(), '', 'selected stable row disambiguates');
+  assert.equal(h.api.state.chatBinding, 'chat-row-A');
   h.api.state.baselineAt = Date.now() - 120000;
   h.addRow(`false_${h.jid}_DUP1`, 'selam', { timeISO: isoAgo(60000) });
   h.api.scan();
-  assert.equal(h.requests.length, 0, 'no reply while the sidebar is ambiguous');
+  assert.equal(h.requests.length, 1);
+
+  h.stableTitle.setAttribute('title', 'Başka Kişi'); // selected row no longer matches the title
+  const secondDuplicate = new El('div', { role: 'row', 'data-testid': 'chat-row-DUP2' });
+  secondDuplicate.appendChild(new El('span', { title: '+1 415 555 0100' }));
+  chatList.appendChild(secondDuplicate);
+  assert.equal(h.api.dom.getSidebarTitleProblem(), 'ambiguous-chat-list-rows');
 });
 
 test('Model & effort opens on a trusted click while OFF and toggles on repeat clicks (browser DOM)', () => {
@@ -3938,8 +3939,7 @@ test('identity harden 8: sidebar titles inside one chat row normalize to one anc
   const duplicate = new El('div', { role: 'row', 'data-testid': 'chat-row-DUP' });
   duplicate.appendChild(new El('span', { title: 'Ali Veli' }));
   chatList.appendChild(duplicate);
-  assert.equal(h.api.dom.getSidebarTitleProblem(), 'ambiguous-chat-list-rows',
-    'two different chat rows are still ambiguous');
+  assert.equal(h.api.dom.getSidebarTitleProblem(), '', 'the selected stable row disambiguates two same-name chats');
 });
 
 test('identity harden 9: an exact group marker rejects an opaque-row chat explicitly', () => {
@@ -4511,4 +4511,148 @@ test('reliability: catch-up on a photo tail stays safe and enqueues nothing', ()
   assert.equal(h.api.catchUpLastMessage(), 'ambiguous');
   assert.match(visibleStatus(h), /could not be verified/i);
   assert.equal(h.api.state.paused, false);
+});
+
+// ---------------------------------------------------------------------------
+// 2026-11-26 bug-hunt regressions
+// ---------------------------------------------------------------------------
+
+test('bug hunt: two same-title contacts bind by the selected stable row id (real DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  const other = new El('div', { role: 'row', 'data-testid': 'conv-B' });
+  other.appendChild(new El('span', { title: 'Ali Veli' }));
+  h.chatList.appendChild(other);
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.chatBinding, 'chat-row-A');
+  assert.notEqual(h.api.state.chatBinding, 'conv-B');
+});
+
+test('bug hunt: processed rows are not re-enqueued when the anchor is lost', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const id = `false_${h.jid}_GAP_DEDUP`;
+  h.fixture.rows.push(freshRow(h.jid, id, 'bir kez'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  h.fixture.rows = [makeRow(h.jid, id, {
+    text: 'bir kez', timeISO: isoAgo(60000), incoming: true
+  })];
+  h.api.scan();
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'no second POST after a gap');
+});
+
+test('bug hunt: outgoing no-text rows never produce a Waiting diagnostic', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(makeRow(h.jid, `false_${h.jid}_OUT_PHOTO`, {
+    text: '', hasText: false, fromMe: true, incoming: false, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.doesNotMatch(view.blocked || '', /Waiting|could not|direction/i);
+  assert.equal(h.requests.length, 0);
+});
+
+test('bug hunt: split reply of 1000 code points and 600 emojis is not dropped', () => {
+  const { h, timers } = armedSplitHarness();
+  const parts = ['a'.repeat(333), 'b'.repeat(333), 'c'.repeat(334)];
+  completeParts(h.requests[0], parts);
+  assert.notEqual(h.api.state.lastError, 'companion-invalid-reply');
+  for (const timer of gapTimers(timers)) timers.fire(timer);
+  for (const timer of gapTimers(timers)) timers.fire(timer);
+
+  const emoji = makeHarness();
+  configure(emoji);
+  emoji.api.enable();
+  armFreshness(emoji);
+  emoji.fixture.rows.push(freshRow(emoji.jid, `false_${emoji.jid}_EMOJI`, 'selam'));
+  emoji.api.scan();
+  const text = '🙂'.repeat(600);
+  complete(emoji.requests[0], text);
+  assert.notEqual(emoji.api.state.lastError, 'companion-invalid-reply');
+});
+
+test('bug hunt: 5x4000 texts flush before exceeding the companion total', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.batchDelaySeconds', 60]] });
+  configure(h);
+  h.api.enable();
+  for (let i = 0; i < 5; i++) {
+    assert.equal(h.api.enqueueMessage('x'.repeat(4000), h.api.state.conversationId, false), true);
+  }
+  assert.ok(h.requests.length >= 1, 'a legal batch was posted');
+  for (const request of h.requests) {
+    const payload = JSON.parse(request.details.data);
+    assert.ok(payload.messages.reduce((sum, m) => sum + Array.from(String(m)).length, 0) <= 16000);
+  }
+  assert.equal(h.api.enqueueMessage('y'.repeat(4001), h.api.state.conversationId, false), false);
+});
+
+test('bug hunt: catch-up row is excluded from seed messages', () => {
+  const h = makeBrowserHarness({ crypto: { randomUUID: () => TEST_UUID } });
+  configure(h);
+  h.api.setRespondToLast(true);
+  h.addRow(`false_${h.jid}_SEED_OLD`, 'eski mesaj', { timeISO: isoAgo(3600000) });
+  h.addRow(`false_${h.jid}_SEED_NEW`, 'son mesaj', { timeISO: isoAgo(30000) });
+  assert.equal(h.api.enable(), true);
+  const seed = h.seedRequests[h.seedRequests.length - 1];
+  assert.ok(seed, 'a seed request exists');
+  const payload = JSON.parse(seed.details.data);
+  const texts = payload.messages.map((m) => m.text);
+  assert.equal(texts.filter((text) => text === 'son mesaj').length, 0, 'catch-up owns that row');
+  assert.ok(texts.includes('eski mesaj'));
+});
+
+test('bug hunt: sent-draft monitor keeps a local deadline and token guard', () => {
+  const source = require('node:fs').readFileSync(SCRIPT_PATH, 'utf8');
+  const start = source.indexOf('function monitorSentDraft');
+  const end = source.indexOf('function afterPartSent', start);
+  const block = source.slice(start, end);
+  assert.match(block, /var deadline = Date\.now\(\)/);
+  assert.match(block, /token !== state\.epoch/);
+  assert.doesNotMatch(block, /state\.sendConfirmDeadline|state\.sendConfirmTimer/);
+});
+
+test('re-review: same-title chat without a stable selected row key fails closed (real DOM)', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  const stableRow = h.body.querySelectorAll('[data-testid="chat-row-A"]')[0];
+  stableRow.removeAttribute('data-testid'); // selected row has no stable id
+  const other = new El('div', { role: 'row', 'data-testid': 'conv-B' });
+  other.appendChild(new El('span', { title: 'Ali Veli' }));
+  h.chatList.appendChild(other);
+  configure(h);
+  assert.equal(h.api.dom.getSelectedChatRowKey(), '');
+  assert.equal(h.api.dom.getSidebarTitleProblem(), 'ambiguous-chat-list-rows');
+  assert.equal(h.api.enable(), false);
+  h.api.state.baselineAt = Date.now() - 120000;
+  h.addRow(`false_${h.jid}_NOBIND`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'no pending reply can target an unbound same-name chat');
+});
+
+test('re-review: sent-draft monitor runs after pending is cleared', () => {
+  const source = require('node:fs').readFileSync(SCRIPT_PATH, 'utf8');
+  const start = source.indexOf('function monitorSentDraft');
+  const end = source.indexOf('function afterPartSent', start);
+  const block = source.slice(start, end);
+  assert.match(block, /token !== state\.epoch/);
+  assert.match(block, /\(state\.pending && state\.pending\.token !== token\)/);
+  assert.doesNotMatch(block, /!state\.pending/);
+  assert.match(source, /'incoming-message-too-long':\s*'[^']{20,}'/);
+});
+
+test('bug hunt: human mappings exist for the fail-closed reason codes', () => {
+  const source = require('node:fs').readFileSync(SCRIPT_PATH, 'utf8');
+  for (const code of [
+    'contact-name-mismatch', 'pane-identity-missing', 'recipient-changed-paused',
+    'reply-queue-full', 'availability-must-be-1-to-500-characters', 'send-aborted'
+  ]) {
+    assert.match(source, new RegExp("'" + code + "':\\s*'[^']{20,}'"));
+  }
 });

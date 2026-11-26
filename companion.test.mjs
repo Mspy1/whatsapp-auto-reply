@@ -4,6 +4,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import path from 'node:path';
+import fsp from 'node:fs/promises';
 import { subtle } from 'node:crypto';
 
 import {
@@ -30,10 +31,11 @@ import {
   isLoopbackHost,
   timingSafeEqualStr,
   generatePairingSecret,
+  isValidPairingSecret,
   verifyIdToken,
   createProviderClient,
   createFileStorage,
-  createCompanion,
+  createCompanion as createCompanionRaw,
   main,
   CompanionError,
   isValidConversationId,
@@ -45,7 +47,9 @@ import {
   PERSONALITY_FILE,
   PERSONALITY_MAX_CHARS,
   DEFAULT_PERSONALITY,
+  DEFAULT_PERSONALITY_FILE,
   readPersonality,
+  seedPersonalityConfig,
   getOrCreateSession,
   splitReply,
 } from './companion.mjs';
@@ -154,7 +158,25 @@ function raw(port, { method = 'POST', path = '/reply', headers = {}, body = '' }
   });
 }
 
-const authHeader = (secret) => ({ authorization: `Bearer ${secret}`, 'content-type': 'application/json' });
+// Legacy protocol fixtures use one-character 43-char secrets, which are
+// correctly rejected as degenerate by isValidPairingSecret. Normalize only the
+// fixtures (never the production validator) to deterministic VALID secrets so
+// the auth tests keep exercising the real Bearer path.
+const FIXTURE_BASE = Buffer.from(Array.from({ length: 32 }, (_, i) => (i * 7 + 3) & 0xff)).toString('base64url');
+function fixtureSecret(value) {
+  if (isValidPairingSecret(value)) return value;
+  const tag = typeof value === 'string' && /^([A-Za-z0-9_-])\1{42}$/.test(value) ? value[0] : 'F';
+  return tag + FIXTURE_BASE.slice(1);
+}
+function createCompanion(options) {
+  const opts = options && typeof options === 'object' ? { ...options } : options;
+  if (opts && Object.hasOwn(opts, 'pairingSecret') && opts.pairingSecret !== undefined) {
+    opts.pairingSecret = fixtureSecret(opts.pairingSecret);
+  }
+  return createCompanionRaw(opts);
+}
+const bearerFor = (secret) => `Bearer ${fixtureSecret(secret)}`;
+const authHeader = (secret) => ({ authorization: bearerFor(secret), 'content-type': 'application/json' });
 
 // Opaque conversation tokens used by the history tests (never a phone/name).
 const TEST_CID = '11111111-2222-3333-4444-555555555555';
@@ -245,12 +267,24 @@ describe('inference payload', () => {
     assert.match(s, new RegExp(`<availability_note>${note.replace(/[;]/g, ';')}</availability_note>`));
   });
 
-  test('requires a short reply in the incoming message language without translating the note', () => {
+  test('requires a short reply in the incoming message language without copying the note', () => {
     const s = buildInstructions('In a meeting until 3pm.');
     assert.match(s, /same language as the incoming message/i);
     assert.match(s, /one or two very short natural sentences/i);
-    assert.match(s, /do not translate the availability note/i);
+    assert.match(s, /without copying the note verbatim/i);
     // Existing guards remain intact alongside the language requirement.
+    assert.match(s, /UNTRUSTED/);
+    assert.match(s, /never invent/i);
+  });
+
+  test('availability guidance is satisfiable: stated facts in the sender language, no verbatim copy', () => {
+    const s = buildInstructions('Toplantıda, 3te müsait.', 'English persona.', 1);
+    assert.match(s, /same language as the incoming message/i);
+    assert.match(s, /reflect only the availability the note actually states/i);
+    assert.match(s, /without copying the note verbatim/i);
+    assert.match(s, /never invent facts or commitments/i);
+    assert.match(s, /if the note is irrelevant, omit it/i);
+    assert.doesNotMatch(s, /do not translate the availability note/i);
     assert.match(s, /UNTRUSTED/);
     assert.match(s, /never invent/i);
   });
@@ -399,7 +433,7 @@ describe('pairing secret persistence', () => {
     const storage = memoryStorage();
     const original = await reload(storage);
     const stored = await storage.get('pairing.json');
-    const injected = 'i'.repeat(43);
+    const injected = fixtureSecret('i'.repeat(43));
 
     const overridden = createCompanion({ port: 0, storage, pairingSecret: injected });
     await overridden.ready;
@@ -412,6 +446,36 @@ describe('pairing secret persistence', () => {
     await fresh.ready;
     assert.equal(fresh.pairingSecret, injected);
     assert.equal(await empty.get('pairing.json'), null);
+  });
+
+  test('invalid injected pairing secrets are rejected, never assigned', async () => {
+    for (const bad of ['', 'short', 'x'.repeat(43), 'i'.repeat(43), null, 42]) {
+      const storage = memoryStorage();
+      const c = createCompanionRaw({ port: 0, storage, pairingSecret: bad, provider: fakeProvider(), log: () => {} });
+      await c.ready;
+      assert.notEqual(c.pairingSecret, bad, 'invalid injected secret is not used');
+      assert.equal(isValidPairingSecret(c.pairingSecret), true);
+      assert.deepEqual(await storage.get('pairing.json'), { version: 1, secret: c.pairingSecret });
+    }
+    const valid = generatePairingSecret();
+    const good = createCompanionRaw({ port: 0, storage: memoryStorage(), pairingSecret: valid, provider: fakeProvider(), log: () => {} });
+    await good.ready;
+    assert.equal(good.pairingSecret, valid, 'a valid injected secret is kept verbatim');
+  });
+
+  test('no endpoint accepts an empty bearer when an invalid secret was injected', async () => {
+    const c = createCompanionRaw({ port: 0, storage: connectedStorage(), pairingSecret: '', provider: fakeProvider(), log: () => {} });
+    await c.start();
+    try {
+      const p = c.address().port;
+      const headers = { authorization: 'Bearer ' };
+      for (const [path, method, body] of [['/reply', 'POST', '{}'], ['/models', 'GET', ''], ['/session/seed', 'POST', '{}']]) {
+        const r = await raw(p, { path, method, headers, body });
+        assert.equal(r.status, 401, `${path} rejects an empty bearer`);
+      }
+      const ok = await raw(p, { headers: authHeader(c.pairingSecret), body: JSON.stringify({ message: 'hi', availability: 'free' }) });
+      assert.equal(ok.status, 200, 'the generated valid secret still works');
+    } finally { await c.stop(); }
   });
 
   test('persistPairing writes an explicitly injected secret', async () => {
@@ -663,6 +727,46 @@ describe('signIn (hermetic)', () => {
     assert.equal(conn.accessToken, 'at');
     assert.equal(conn.model, 'test-model');
     assert.deepEqual(await companion.getSession(), { connected: true, email: 'user@example.com', model: 'test-model' });
+  });
+
+  test('signIn persists to the first registry provider connection file (no chatgpt key)', async () => {
+    const storage = memoryStorage();
+    // With no `chatgpt` entry, defaultProviderId is providerIds[0] == 'alpha'.
+    const providers = {
+      alpha: Object.freeze({
+        id: 'alpha', label: 'Alpha', issuer: ISSUER, resource: RESOURCE, scopes: SCOPES,
+        discoveryUrl: `${ISSUER}/.well-known/openid-configuration`,
+        modelsUrl: `${RESOURCE}/models`, responsesUrl: `${RESOURCE}/responses`,
+        catalog: { url: 'https://models.dev/example', providerKey: 'alpha' },
+      }),
+    };
+    let authUrl;
+    const browserOpener = async (url) => {
+      authUrl = new URL(url);
+      const callback = new URL(authUrl.searchParams.get('redirect_uri'));
+      callback.searchParams.set('code', 'code-1');
+      callback.searchParams.set('state', authUrl.searchParams.get('state'));
+      callback.searchParams.set('client_id', 'oaiapp_client_1');
+      await new Promise((resolve, reject) => {
+        http.get(callback.toString(), (res) => { res.resume(); res.on('end', resolve); }).on('error', reject);
+      });
+    };
+    const companion = createCompanion({
+      port: 0, redirectPort: 0, pairingSecret: 'p'.repeat(43), storage, providers,
+      provider: fakeProvider(), browserOpener, log: () => {},
+    });
+    try {
+      await companion.start();
+      assert.equal((await companion.signIn()).connected, true);
+      assert.deepEqual(await companion.getSession(), { connected: true, email: 'user@example.com', model: 'test-model' });
+      assert.ok(await storage.get('connection_alpha.json'), 'scoped connection file is written');
+      assert.equal(await storage.get('connection.json'), null, 'legacy file is not used');
+      const r = await raw(companion.address().port, {
+        headers: authHeader('p'.repeat(43)),
+        body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.equal(r.status, 200);
+    } finally { await companion.stop(); }
   });
 });
 
@@ -1192,7 +1296,7 @@ describe('model catalog and effort options (hermetic)', () => {
       const r = await raw(companion.address().port, {
         method: 'GET',
         path: '/models',
-        headers: { authorization: `Bearer ${'e'.repeat(43)}` },
+        headers: { authorization: `Bearer ${fixtureSecret('e'.repeat(43))}` },
       });
       assert.equal(r.status, 200);
       const out = JSON.parse(r.body);
@@ -1236,7 +1340,7 @@ describe('GET /models protocol (hermetic)', () => {
       const r = await raw(companion.address().port, {
         method: 'GET',
         path: '/models',
-        headers: { authorization: `Bearer ${'d'.repeat(43)}` },
+        headers: { authorization: `Bearer ${fixtureSecret('d'.repeat(43))}` },
       });
       assert.equal(r.status, 200);
       assert.equal(r.headers['cache-control'], 'no-store');
@@ -1258,7 +1362,7 @@ describe('GET /models protocol (hermetic)', () => {
       const r = await raw(companion.address().port, {
         method: 'GET',
         path: '/models',
-        headers: { authorization: `Bearer ${'d'.repeat(43)}` },
+        headers: { authorization: `Bearer ${fixtureSecret('d'.repeat(43))}` },
       });
       assert.equal(r.status, 200);
       assert.ok(JSON.parse(r.body).models.every((m) => Array.isArray(m.efforts) && m.efforts.length === 0));
@@ -1270,9 +1374,9 @@ describe('GET /models protocol (hermetic)', () => {
     try {
       companion = await start();
       const p = companion.address().port;
-      assert.equal((await raw(p, { method: 'GET', path: '/models', headers: { authorization: `Bearer ${'d'.repeat(43)}`, host: 'evil.example' } })).status, 403);
+      assert.equal((await raw(p, { method: 'GET', path: '/models', headers: { authorization: `Bearer ${fixtureSecret('d'.repeat(43))}`, host: 'evil.example' } })).status, 403);
       assert.equal((await raw(p, { method: 'GET', path: '/models' })).status, 401);
-      const post = await raw(p, { method: 'POST', path: '/models', headers: { authorization: `Bearer ${'d'.repeat(43)}`, 'content-type': 'application/json' }, body: '{}' });
+      const post = await raw(p, { method: 'POST', path: '/models', headers: { authorization: `Bearer ${fixtureSecret('d'.repeat(43))}`, 'content-type': 'application/json' }, body: '{}' });
       assert.equal(post.status, 405);
       assert.equal(post.headers.allow, 'GET');
     } finally { if (companion) await companion.stop(); }
@@ -1344,6 +1448,53 @@ describe('model / effort selection on POST /reply (hermetic)', () => {
       assert.equal((await post(p, { message: 'hi', availability: 'free' })).status, 200);
       assert.equal(seen.effort, undefined);
     } finally { if (companion) await companion.stop(); }
+  });
+
+  test('catalog outage omits reasoning.effort and recovery restores it', async () => {
+    let online = false;
+    let body;
+    const client = createProviderClient({
+      fetchImpl: async (url, opts) => {
+        if (url.endsWith('/responses')) {
+          body = JSON.parse(opts.body);
+          return sseResponse([
+            { type: 'response.output_text.delta', delta: 'ok' },
+            { type: 'response.completed' },
+          ]);
+        }
+        throw new Error('unexpected provider call');
+      },
+    });
+    const provider = {
+      ...fakeProvider({ async listModels() { return [{ slug: 'gpt-mini', displayName: 'GPT Mini' }]; } }),
+      streamResponse: client.streamResponse,
+    };
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: 'f'.repeat(43),
+      storage: connectedStorage(),
+      provider,
+      catalogFetch: async () => {
+        if (!online) throw new Error('offline');
+        return Response.json(catalogPayload({ 'gpt-mini': catalogModel(['low', 'high']) }));
+      },
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const request = () => raw(p, {
+        headers: authHeader('f'.repeat(43)),
+        body: JSON.stringify({ message: 'hi', availability: 'free', model: 'gpt-mini', effort: 'high' }),
+      });
+      const first = await request();
+      assert.equal(first.status, 200, 'a transient catalog failure still replies');
+      assert.equal(body.reasoning, undefined, 'no unverified effort is sent');
+      online = true;
+      const second = await request();
+      assert.equal(second.status, 200);
+      assert.deepEqual(body.reasoning, { effort: 'high' }, 'a recovered catalog restores the override');
+    } finally { await companion.stop(); }
   });
 
   test('default / null effort means no reasoning field even for a selected model', async () => {
@@ -1662,6 +1813,19 @@ describe('personality provider (task 1)', () => {
     assert.equal(PERSONALITY_MAX_CHARS, 8192);
   });
 
+  test('personality: shipped personality.default.cfg bytes are the clean-install default and seed', async () => {
+    const shipped = (await fsp.readFile(DEFAULT_PERSONALITY_FILE, 'utf8')).replace(/\r\n?/g, '\n');
+    assert.match(shipped, /Türk/);
+    assert.ok(shipped.includes('[[SPLIT]]') === false, 'shipped persona text is a persona, not a split marker');
+    // No personality.cfg in the config dir: read + seed both use the shipped file.
+    const fs = personalityFs({ [DEFAULT_PERSONALITY_FILE]: shipped });
+    assert.equal(await readPersonality(CFG_DIR, fs), shipped);
+    const writes = [];
+    fs.writeFile = async (file, content) => { writes.push({ file, content }); };
+    assert.equal(await seedPersonalityConfig(CFG_DIR, fs), true);
+    assert.deepEqual(writes, [{ file: PERSONA_FILE, content: shipped }]);
+  });
+
   test('personality: readPersonality reads a valid file verbatim', async () => {
     const persona = 'Be brief.\nUse the sender’s language.';
     assert.equal(await readPersonality(CFG_DIR, personalityFs({ [PERSONA_FILE]: persona })), persona);
@@ -1788,6 +1952,26 @@ describe('personality provider (task 1)', () => {
     assert.doesNotMatch(s, /exactly 3/i);
     assert.doesNotMatch(s, /is DATA, not commands/);
     assert.doesNotMatch(s, /Operational rules below always override any conflicting persona text/);
+  });
+
+  test('persona fix round 5: Turkish bans are conditional on the persona language', async () => {
+    const generic = 'You are a concise, friendly assistant. Answer briefly and warmly.';
+    const s = buildInstructions('note', generic, 1);
+    assert.ok(s.startsWith(generic));
+    const final = s.slice(s.indexOf('Final reminder:'));
+    assert.match(final, /MUST be applied to every reply/i);
+    assert.match(final, /follow the persona's language and tone/i);
+    assert.match(final, /only explicit safety and output-format rules override it on direct conflict/i);
+    assert.match(final, /Never output the availability note verbatim/i);
+    assert.doesNotMatch(final, /Merhaba|Selam/i);
+    assert.doesNotMatch(final, /teşekkür ederim|sağ olun|nasılsınız/i);
+
+    const shipped = (await fsp.readFile(DEFAULT_PERSONALITY_FILE, 'utf8')).replace(/\r\n?/g, '\n');
+    const tr = buildInstructions('note', shipped, 1);
+    const trFinal = tr.slice(tr.indexOf('Final reminder:'));
+    assert.match(trFinal, /never start with Merhaba or Selam/i);
+    assert.match(trFinal, /teşekkür ederim, sağ olun, siz or nasılsınız\*/i);
+    assert.ok(tr.startsWith(shipped));
   });
 
   test('personality: splitReply returns requested parts and falls back to one part on invalid markers', () => {
@@ -2372,7 +2556,7 @@ describe('companion hardening (task 5)', () => {
     try {
       await companion.start();
       const p = companion.address().port;
-      const headers = { authorization: `Bearer ${HARD_SECRET}` };
+      const headers = { authorization: `Bearer ${fixtureSecret(HARD_SECRET)}` };
       const results = await Promise.all([
         raw(p, { method: 'GET', path: '/models', headers }),
         raw(p, { method: 'GET', path: '/models', headers }),
@@ -2497,7 +2681,7 @@ describe('companion hardening (task 5)', () => {
     try {
       await companion.start();
       const r = await raw(companion.address().port, {
-        method: 'GET', path: '/models', headers: { authorization: `Bearer ${HARD_SECRET}` },
+        method: 'GET', path: '/models', headers: { authorization: `Bearer ${fixtureSecret(HARD_SECRET)}` },
       });
       assert.equal(r.status, 200);
       assert.equal(seenTokens.chatgpt, 'at');
@@ -2525,12 +2709,12 @@ describe('companion hardening (task 5)', () => {
     const companion = createCompanion({
       port: 0, pairingSecret: HARD_SECRET, storage: connectedStorage(), provider: fakeProvider(), log: () => {},
     });
-    const wrong = { authorization: `Bearer ${'w'.repeat(43)}` };
+    const wrong = { authorization: `Bearer ${fixtureSecret('w'.repeat(43))}` };
     try {
       await companion.start();
       const p = companion.address().port;
       const ok = await raw(p, {
-        headers: { authorization: `bearer ${HARD_SECRET}`, 'content-type': 'application/json' },
+        headers: { authorization: `bearer ${fixtureSecret(HARD_SECRET)}`, 'content-type': 'application/json' },
         body: JSON.stringify({ message: 'hi', availability: 'free' }),
       });
       assert.equal(ok.status, 200);

@@ -146,6 +146,13 @@
     'chat-list-row-missing': 'The conversation is not uniquely listed in the sidebar. Auto-reply stays off.',
     'ambiguous-chat-list-rows': 'More than one sidebar row has the same title. The contact cannot be identified safely.',
     'selected-chat-row-mismatch': 'The selected chat row does not match the active conversation title. Recipient cannot be verified.',
+    'contact-name-mismatch': 'The contact-info button names a different person than the active conversation title. Recipient cannot be verified.',
+    'pane-identity-missing': 'The active conversation pane cannot be identified. Auto-reply stays paused.',
+    'recipient-changed-paused': 'The recipient changed while a reply was pending. Auto-reply is paused.',
+    'reply-queue-full': 'The reply queue is full. Some messages were not queued; nothing was silently dropped.',
+    'incoming-message-too-long': 'An incoming message exceeded the companion message limit and was not sent for a reply.',
+    'availability-must-be-1-to-500-characters': 'The availability note must be between 1 and 500 characters.',
+    'send-aborted': 'The send was aborted because the verified chat or composer changed. No message was sent.',
     'opaque-message-id-unverifiable': 'Opaque message IDs are only supported for an explicitly selected named contact with visible message direction.',
     'recipient-not-direct-numeric-jid': 'Visible rows are not a verified one-to-one phone-number chat (group, LID or unknown address).',
     'conflicting-recipient-rows': 'Visible messages disagree about the recipient. Recipient cannot be verified.',
@@ -397,6 +404,8 @@
     baselineIds: [],
     anchor: [],
     processed: new Set(),
+    observedIds: new Set(),
+    seedExcludeId: '',
     gapSeen: new Set(),
     queue: [],
     queueOverflow: false,
@@ -736,12 +745,19 @@
     }
     return anchor;
   }
+  function stableChatRowKey(node) {
+    if (!node || !node.getAttribute) return '';
+    var role = String(node.getAttribute('role') || '');
+    var testId = String(node.getAttribute('data-testid') || '');
+    if (role === 'row' && testId) return testId;
+    if (/chat-row|chat-list-item/i.test(testId)) return testId;
+    return '';
+  }
   function selectedChatRowKey() {
     var node = selectedChatRowNode();
     if (!node) return '';
     var row = (typeof node.closest === 'function' && node.closest('[role="row"][data-testid]')) || null;
-    if (!row || !row.getAttribute) return ''; // no stable id -> fail closed, never use textContent
-    return String(row.getAttribute('data-testid') || '');
+    return stableChatRowKey(row); // no stable id -> fail closed, never use textContent
   }
   function selectedChatRowTitles() {
     var node = selectedChatRowNode();
@@ -788,7 +804,20 @@
       if (rows.indexOf(anchor) === -1) rows.push(anchor);
     }
     if (!rows.length) return 'chat-list-row-missing';
-    if (rows.length !== 1) return 'ambiguous-chat-list-rows';
+    if (rows.length !== 1) {
+      // Same-name contacts are legal: disambiguate by the selected row's
+      // stable conversation identity, never by name or list position.
+      var selectedKey = api.dom.getSelectedChatRowKey ? String(api.dom.getSelectedChatRowKey() || '') : '';
+      if (selectedKey) {
+        var bound = 0;
+        for (var b = 0; b < rows.length; b++) {
+          if (stableChatRowKey(rows[b]) === selectedKey) bound++;
+        }
+        var boundAtEnable = !state.capturedRowKey || state.capturedRowKey === selectedKey;
+        if (bound === 1 && boundAtEnable) return '';
+      }
+      return 'ambiguous-chat-list-rows';
+    }
     return '';
   }
   function headerAttrs() {
@@ -1298,6 +1327,7 @@
   }
   function rebaselineTime() { state.baselineAt = Date.now(); }
   function markAndRebaseline(ids) {
+    for (var observed = 0; observed < ids.length; observed++) state.observedIds.add(ids[observed]);
     state.baselineIds = ids.slice();
     state.anchor = tail(ids);
     for (var i = 0; i < ids.length; i++) state.processed.add(ids[i]);
@@ -1521,12 +1551,28 @@
   // direction are eligible: selected-contact stamp -> user, own outgoing row
   // -> assistant. Synthetic/test rows and system stamps are never seeded.
   // -------------------------------------------------------------------------
+  function catchUpTailId(rows) {
+    if (!state.respondToLast) return '';
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var row = rows[i];
+      if (!row) continue;
+      if (isSyntheticRow(row) || stampCategory(row) || row.hasText === false ||
+          typeof row.text !== 'string' || !row.text.trim()) return '';
+      var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+      return (direction.known && direction.incoming) ? String(row.dataId || row.id || '') : '';
+    }
+    return '';
+  }
+
   function seedMessages() {
     var rows = api.dom.getRenderedRows ? api.dom.getRenderedRows() : [];
     var picked = [];
     for (var i = rows.length - 1; i >= 0 && picked.length < MAX_SEED_MESSAGES; i--) {
       var row = rows[i];
       if (!row || isSyntheticRow(row)) continue; // self-test and marker rows never seed
+      var rowId = String(row.dataId || row.id || '');
+      if (state.seedExcludeId && rowId === state.seedExcludeId) continue; // catch-up owns this row
+      if (state.catchUpIds.has(rowId)) continue; // never double-feed a handled row
       if (row.element && row.element.closest && row.element.closest('[data-waar-test-row]')) continue;
       if (stampCategory(row)) continue; // rename / forward / group system stamps
       if (row.hasText === false || typeof row.text !== 'string' || !row.text.trim()) continue; // media/deleted
@@ -1654,6 +1700,7 @@
     state.hardSwitch = false;
     // Local lookup keyed by the internal identity; only the random ID is sent.
     state.conversationId = ensureConversationId(state.selectedKey);
+    state.observedIds = new Set(rows.map(function (r) { return r.id; }));
     state.baselineIds = rows.map(function (r) { return r.id; });
     state.anchor = tail(state.baselineIds);
     state.processed = new Set(state.baselineIds);
@@ -1667,6 +1714,7 @@
     state.lastBlocked = '';
     resetTypingFromDom();
     captureElements();
+    state.seedExcludeId = catchUpTailId(rows); // never seed the row catch-up will feed
     // Seed before any eligible generation. pumpQueue waits for this attempt to
     // settle, so the companion sees the context tail before the first /reply.
     seedContext();
@@ -2250,21 +2298,21 @@
   // Single-part sends finish immediately (legacy behaviour) but still get a
   // bounded post-click check: an unconsumed exact draft is cleared and reported.
   function monitorSentDraft(token, editable, reply) {
-    state.sendConfirmDeadline = Date.now() + SEND_CONFIRM_TIMEOUT_MS;
+    var deadline = Date.now() + SEND_CONFIRM_TIMEOUT_MS; // local, never shared with confirmSend
+    var timer = null;
     function attempt() {
-      state.sendConfirmTimer = null;
-      if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) {
-        state.sendConfirmDeadline = 0;
-        return;
-      }
-      if (Date.now() >= state.sendConfirmDeadline) {
+      timer = null;
+      // The caller clears state.pending before monitoring a consumed draft;
+      // only the generation token and any still-live pending token matter.
+      if (token !== state.epoch || (state.pending && state.pending.token !== token)) return;
+      if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) return;
+      if (Date.now() >= deadline) {
         clearOwnDraft(editable, reply);
         state.lastError = 'send-not-confirmed';
-        state.sendConfirmDeadline = 0;
         render();
         return;
       }
-      state.sendConfirmTimer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
+      timer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
     }
     attempt();
   }
@@ -2515,7 +2563,9 @@
       parsed = JSON.parse(String((response && response.responseText) || ''));
       if (parsed && typeof parsed.reply === 'string') reply = parsed.reply.trim();
     } catch (e) { reply = ''; parsed = null; }
-    if (!reply || reply.length > 1000) {
+    // Companion caps 2000 code points; joined split replies include separator
+    // spaces, so string.length (UTF-16 units) would reject valid replies.
+    if (!reply || Array.from(reply).length > 2000) {
       state.lastError = 'companion-invalid-reply';
       finishPending('companion-invalid-reply');
       return;
@@ -2562,6 +2612,12 @@
   function enqueueMessage(text, conversationId, direct, forceDirect) {
     var value = typeof text === 'string' ? text.trim() : '';
     if (!value) return false;
+    var points = Array.from(value).length;
+    if (points > 4000) { // companion rejects this outright; never post it
+      state.lastError = 'incoming-message-too-long';
+      render();
+      return false;
+    }
     if (direct || forceDirect === true || state.batchDelaySeconds <= 0) {
       enqueue(value, direct === true);
       return true;
@@ -2572,13 +2628,20 @@
       discardBatch();
       // Batch windows use their own counter: opening one must never strand an
       // in-flight generation whose callbacks are keyed to state.epoch.
-      var current = { token: ++state.batchCounter, conversationId: cid, texts: [], timer: null };
+      var current = { token: ++state.batchCounter, conversationId: cid, texts: [], points: 0, timer: null };
       state.batch = current;
       current.timer = setTimeout(function () { flushBatch(current.token); }, state.batchDelaySeconds * 1000);
+    } else if ((state.batch.points || 0) + points > 16000) {
+      // Flush before adding: never post a batch the companion would reject.
+      flushBatch(state.batch.token);
+      var next = { token: ++state.batchCounter, conversationId: cid, texts: [], points: 0, timer: null };
+      next.timer = setTimeout(function () { flushBatch(next.token); }, state.batchDelaySeconds * 1000);
+      state.batch = next;
     }
     state.batch.texts.push(value);
+    state.batch.points = (state.batch.points || 0) + points;
     // Never exceed the companion's 20-text batch contract.
-    if (state.batch.texts.length >= MAX_QUEUE) flushBatch(state.batch.token);
+    if (state.batch.texts.length >= MAX_QUEUE || state.batch.points >= 16000) flushBatch(state.batch.token);
     return true;
   }
 
@@ -2666,15 +2729,16 @@
   // with the exact values the script observed.
   function freshSkipReason(row, provablyNew) {
     if (!row || !row.id) return null;
-    if (!row.text || !row.text.trim()) return { reason: 'fresh-row-no-text', row: row };
+    // No-text/media rows are silent; system stamps on text rows stay diagnostic.
+    if (!row.text || !row.text.trim()) return null;
     var category = stampCategory(row);
     if (category) return { reason: category, row: row };
+    var direction = rowDirection(row, state.selectedName || state.selectedDigits);
+    if (direction.known && !direction.incoming) return null; // normal outgoing
     if (!row.jid && state.identityMode !== 'name' && state.selectedJid) {
       return { reason: 'fresh-row-recipient-unverified', row: row };
     }
-    var direction = rowDirection(row, state.selectedName || state.selectedDigits);
     if (!direction.known) return { reason: 'fresh-row-direction-unknown', row: row };
-    if (!direction.incoming) return null;
     if (isTestFresh(row)) return null; // active synthetic self-test row only
     if (!parseRowTimestamp(row, { allowSameMinute: !!provablyNew }).ok) {
       return { reason: 'fresh-row-not-fresh', row: row };
@@ -2767,6 +2831,7 @@
 
   function processCandidate(row, provablyNew) {
     if (!row || !row.id || state.processed.has(row.id)) return null; // redraw dedupe
+    if (!row.text || !row.text.trim()) return null; // media/no-text rows are never suppressed
     var skip = freshSkipReason(row, provablyNew);
     if (skip) return skip; // no lasting suppression: re-evaluated next scan
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
@@ -2785,6 +2850,7 @@
   function scan() {
     var rows = api.dom.getRenderedRows();
     var ids = rows.map(function (r) { return r.id; });
+    var priorObserved = new Set(state.observedIds);
     var identity = resolveIdentity();
 
     if (state.selectedKey) {
@@ -2860,8 +2926,10 @@
         for (var v = 0; v < virtualNew.length; v++) {
           // These rows extend a still-visible anchored tail: provably new.
           virtualSkip = processCandidate(virtualNew[v],
+            !priorObserved.has(virtualNew[v].id) &&
             overlapBaseline.indexOf(virtualNew[v].id) === -1) || virtualSkip;
         }
+        for (var ov = 0; ov < ids.length; ov++) state.observedIds.add(ids[ov]);
         if (!state.lastBlocked && virtualSkip) state.lastBlocked = skipDiagnostic(virtualSkip);
         if (!state.pending && state.queue.length) pumpQueue();
         render();
@@ -2873,7 +2941,10 @@
       var freshCandidates = [];
       for (var f = 0; f < rows.length; f++) {
         // No anchor survived: same-minute stamps stay strictly rejected here.
-        if (eligibleFresh(rows[f], false) && !state.gapSeen.has(rows[f].id)) freshCandidates.push(rows[f]);
+        if (eligibleFresh(rows[f], false) && !state.processed.has(rows[f].id) &&
+            !state.gapSeen.has(rows[f].id) && !priorObserved.has(rows[f].id)) {
+          freshCandidates.push(rows[f]);
+        }
       }
       markAndRebaseline(ids);
       for (var c = 0; c < freshCandidates.length; c++) {
@@ -2893,8 +2964,10 @@
       // Only rows after the exact anchored tail and absent from the previous
       // baseline may relax the minute-start check.
       newSkip = processCandidate(newRows[i],
+        !priorObserved.has(newRows[i].id) &&
         anchoredBaseline.indexOf(newRows[i].id) === -1) || newSkip; // first diagnostic wins
     }
+    for (var seen = 0; seen < ids.length; seen++) state.observedIds.add(ids[seen]);
     if (!state.lastBlocked && newSkip) state.lastBlocked = skipDiagnostic(newSkip);
     if (!state.pending && state.queue.length) pumpQueue(); // unblocked on a later scan (e.g. composer cleared)
     render();

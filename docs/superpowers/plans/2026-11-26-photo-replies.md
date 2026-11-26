@@ -15,7 +15,7 @@
 - `waar.imageReplies`: boolean, default false; image replies are impossible until enabled.
 - Image formats: PNG, JPEG, WEBP, non-animated GIF only.
 - Userscript downscale: max 768 px long edge, JPEG quality 0.72, data URL <= 1.5 MiB; otherwise skip safely.
-- Companion `/reply` whitelist: existing keys plus optional `image` (single) or `images` (array aligned with `messages`), max 2 images/request, each data URL <= 1.5 MiB; companion body cap 4 MiB.
+- Companion `/reply` whitelist: existing keys plus optional `image` (single) or `images` (array aligned with `messages`) and `imageOnly` flag, max 2 images/request, each data URL <= 1.5 MiB (about 2 MiB base64); companion body cap 6 MiB.
 - Responses image part: `{"type":"input_image","image_url":"data:<mime>;base64,...","detail":"low"|"auto"}`; no `file_id`, no remote URL, no tools.
 - SIWC invariant: `store:false`, `stream:true`, array `input`, no forbidden fields, no cookies/tokens/API key.
 - No recipient name, phone, JID, WhatsApp message metadata, pairing secret, or conversation map in provider payload.
@@ -50,11 +50,11 @@
 
 **Files:** Modify `companion.mjs`, `companion.test.mjs`.
 
-**Interfaces:** Extends `/reply` with `image?: string` and `images?: string[]`; produces `validateReplyBody` result with normalized `images` array.
+**Interfaces:** Extends `/reply` with `image?: string`, `images?: string[]`, and `imageOnly?: true`; produces `validateReplyBody` result with normalized `images` array and an `imageOnly` flag.
 
 - [ ] Step 1: Write failing tests: valid data URL accepted; bad MIME rejected; over-cap rejected; >2 images rejected; old text-only body unchanged; no image bytes echoed in errors.
 - [ ] Step 2: Run focused companion tests; expected FAIL.
-- [ ] Step 3: Extend `REPLY_KEYS`, `validateReplyBody`, `LIMITS.maxBodyBytes=4*1024*1024`; strict regex `^data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$`; cap decoded bytes; reject animated GIF only at userscript side.
+- [ ] Step 3: Extend `REPLY_KEYS`, `validateReplyBody`, `LIMITS.maxBodyBytes=6*1024*1024`; strict regex `^data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$`; cap decoded bytes; accept image-only requests via `imageOnly:true` and persist `[photo]` marker instead of empty/caption text.
 - [ ] Step 4: Run tests; expected PASS.
 - [ ] Step 5: Commit: `feat: accept bounded image data URLs over loopback`.
 

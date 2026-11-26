@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fsp from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import {
   randomBytes,
   randomUUID,
@@ -165,11 +165,15 @@ export const SEED_LIMITS = Object.freeze({
 // untrusted for structure: control characters are removed, delimiters are
 // neutralized and explicit operational rules win only on a direct conflict.
 // No secrets, names, phone numbers or WhatsApp metadata belong in this file.
-// DEFAULT_PERSONALITY is kept in sync with personality.default.cfg in the repo.
+// The shipped personality.default.cfg is the real clean-install default; the
+// constant below is only a small fallback for an unreadable shipped file.
 // ---------------------------------------------------------------------------
 export const PERSONALITY_FILE = 'personality.cfg';
 export const PERSONALITY_MAX_CHARS = 8192;
 export const SPLIT_MARKER = '[[SPLIT]]';
+export const DEFAULT_PERSONALITY_FILE = path.join(
+  path.dirname(fileURLToPath(import.meta.url)), 'personality.default.cfg',
+);
 export const DEFAULT_PERSONALITY = [
   'Be warm, concise and natural, like a thoughtful friend replying on WhatsApp.',
   "Use short, everyday sentences and match the sender's language and tone.",
@@ -195,16 +199,15 @@ function cleanPersonalityText(value) {
 }
 
 /**
- * Read the user's persona once. Missing, empty, oversize, control-only or
- * marker-only files all fall back to the built-in default. This function NEVER
- * throws: a personality problem must never block a reply.
+ * The shipped persona is read from the companion's own directory (resolved via
+ * import.meta.url), using the same injectable fs as the config dir. A missing
+ * or malformed shipped file degrades to the small in-code constant; it never
+ * throws or blocks a reply.
  */
-export async function readPersonality(dir, fsImpl = fsp) {
+async function loadDefaultPersonality(fsImpl = fsp, source = DEFAULT_PERSONALITY_FILE) {
   try {
-    const raw = await fsImpl.readFile(path.join(dir, PERSONALITY_FILE), 'utf8');
+    const raw = await fsImpl.readFile(source, 'utf8');
     if (typeof raw !== 'string') return DEFAULT_PERSONALITY;
-    const rawSize = Array.from(raw).length;
-    if (rawSize < 1 || rawSize > PERSONALITY_MAX_CHARS) return DEFAULT_PERSONALITY;
     const cleaned = cleanPersonalityText(raw);
     const size = Array.from(cleaned).length;
     if (size < 1 || size > PERSONALITY_MAX_CHARS) return DEFAULT_PERSONALITY;
@@ -216,12 +219,34 @@ export async function readPersonality(dir, fsImpl = fsp) {
 }
 
 /**
+ * Read the user's persona once. Missing, empty, oversize, control-only or
+ * marker-only files all fall back to the shipped default. This function NEVER
+ * throws: a personality problem must never block a reply.
+ */
+export async function readPersonality(dir, fsImpl = fsp, defaultSource = DEFAULT_PERSONALITY_FILE) {
+  const fallback = () => loadDefaultPersonality(fsImpl, defaultSource);
+  try {
+    const raw = await fsImpl.readFile(path.join(dir, PERSONALITY_FILE), 'utf8');
+    if (typeof raw !== 'string') return fallback();
+    const rawSize = Array.from(raw).length;
+    if (rawSize < 1 || rawSize > PERSONALITY_MAX_CHARS) return fallback();
+    const cleaned = cleanPersonalityText(raw);
+    const size = Array.from(cleaned).length;
+    if (size < 1 || size > PERSONALITY_MAX_CHARS) return fallback();
+    if (!cleaned.split(SPLIT_MARKER).join('').trim()) return fallback();
+    return cleaned;
+  } catch {
+    return fallback();
+  }
+}
+
+/**
  * Physical seeding: on first run, copy the shipped default personality into
  * the config dir so the user can edit a real file. Best-effort only: an
  * unwritable dir keeps the built-in fallback in readPersonality. This is
  * deliberately separate from readPersonality so read counts stay predictable.
  */
-export async function seedPersonalityConfig(dir, fsImpl = fsp) {
+export async function seedPersonalityConfig(dir, fsImpl = fsp, defaultSource = DEFAULT_PERSONALITY_FILE) {
   try {
     const target = path.join(dir, PERSONALITY_FILE);
     try {
@@ -231,7 +256,7 @@ export async function seedPersonalityConfig(dir, fsImpl = fsp) {
       if (!err || err.code !== 'ENOENT') return false;
     }
     await fsImpl.mkdir(dir, { recursive: true, mode: 0o700 });
-    await fsImpl.writeFile(target, DEFAULT_PERSONALITY, { mode: 0o600 });
+    await fsImpl.writeFile(target, await loadDefaultPersonality(fsImpl, defaultSource), { mode: 0o600 });
     try { await fsImpl.chmod(target, 0o600); } catch { /* best effort */ }
     return true;
   } catch {
@@ -503,6 +528,10 @@ function personaForInstructions(personality) {
   return Array.from(safe).slice(0, PERSONALITY_MAX_CHARS).join('');
 }
 
+// Turkish-specific style bans only apply to a persona that is actually Turkish.
+// Other personas get a language/tone reminder with no Turkish phrases at all.
+const TURKISH_PERSONA_RE = /Türk|Türkçe|çğıöşü|WhatsApp|napıyon|bilmiyom|yazışma|günlük/i;
+
 export function buildInstructions(availabilityNote, personality, splitCount) {
   const note = String(availabilityNote ?? '').trim().replace(/[<>]/g, '');
   const persona = personaForInstructions(personality);
@@ -522,7 +551,7 @@ export function buildInstructions(availabilityNote, personality, splitCount) {
   rules.push(AVAILABILITY);
   rules.push(`<availability_note>${note}</availability_note>`);
   rules.push('The availability note is context only: never output it verbatim, never send it as a reply part, and never add labels, meta text or a preamble.');
-  rules.push('Write the reply in the same language as the incoming message, in one or two very short natural sentences. Do not translate the availability note or add a separate explanation.');
+  rules.push('Write the reply in the same language as the incoming message, in one or two very short natural sentences. Reflect only the availability the note actually states, in that language, without copying the note verbatim; never invent facts or commitments; if the note is irrelevant, omit it.');
   rules.push('Output only the reply text itself, with no preamble, quoting, or labels.');
   // Split instructions are appended only for an explicit 2 or 3 part request.
   // AT MOST N: a shorter, natural reply is correct; filler (e.g. echoing the
@@ -531,11 +560,13 @@ export function buildInstructions(availabilityNote, personality, splitCount) {
     rules.push(`Split your answer into at most ${splitCount} short natural parts separated by the literal marker ${SPLIT_MARKER}. If the reply naturally needs fewer parts, output fewer; never invent filler parts. Output only the parts and markers, with no labels or numbering.`);
   }
   // Recency reinforcement: the generic/same-language rules and the split rule
-  // come after the persona, so restate its precedence at the very end, with
-  // concrete style bans (style, not safety). The same-language rule stays;
-  // the persona wins on style, never on safety or explicit output format.
+  // come after the persona, so restate its precedence at the very end (style,
+  // not safety). Concrete Turkish bans apply only to Turkish personas; other
+  // personas get a neutral language/tone reminder.
   if (persona) {
-    rules.push('Final reminder: the user-authored persona at the top MUST be applied to every reply. Its casual Turkish style, tone and rhythm win over the generic style and same-language rules above; only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim. Enforce the persona concretely in casual chat: never start with Merhaba or Selam; never use teşekkür ederim, sağ olun, siz or nasılsınız*; no sentence-ending full stops; prefer lowercase starts and short close-friend lines with contractions like napıyon and bilmiyom.');
+    rules.push(TURKISH_PERSONA_RE.test(persona)
+      ? 'Final reminder: the user-authored persona at the top MUST be applied to every reply. Its casual Turkish style, tone and rhythm win over the generic style and same-language rules above; only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim. Enforce the persona concretely in casual chat: never start with Merhaba or Selam; never use teşekkür ederim, sağ olun, siz or nasılsınız*; no sentence-ending full stops; prefer lowercase starts and short close-friend lines with contractions like napıyon and bilmiyom.'
+      : 'Final reminder: the user-authored persona at the top MUST be applied to every reply. Follow the persona\'s language and tone for every reply; where it conflicts with the generic style rules above, the persona wins. Only explicit safety and output-format rules override it on direct conflict. Never output the availability note verbatim.');
   }
   return rules.join(' ');
 }
@@ -1347,7 +1378,11 @@ export function createCompanion(options = {}) {
   // Resolve the pairing secret once, then keep the same value for the lifetime
   // of this instance. Storage is async, so callers await `ready` before serving
   // or reading `pairingSecret`; an injected secret is available synchronously.
-  const hasInjectedSecret = Object.hasOwn(options, 'pairingSecret') && injectedSecret !== undefined;
+  // An injected secret must satisfy the SAME validity rules as a stored one.
+  // Otherwise '' (or any degenerate string) would authenticate `Bearer ` and
+  // could spend the signed-in plan. Invalid injections fall back to the stored
+  // or freshly generated secret; generated/stored secrets are already valid.
+  const hasInjectedSecret = Object.hasOwn(options, 'pairingSecret') && isValidPairingSecret(injectedSecret);
   let pairingSecret = hasInjectedSecret ? injectedSecret : null;
 
   const ready = (async () => {
@@ -1385,19 +1420,23 @@ export function createCompanion(options = {}) {
   const defaultProviderId = providers[DEFAULT_PROVIDER_ID] ? DEFAULT_PROVIDER_ID : providerIds[0];
   const clients = providerClients ?? { [defaultProviderId]: provider };
   const clientFor = (id) => clients[id] ?? provider;
-  // Connections are scoped per provider: the default provider keeps the legacy
-  // `connection.json` name, every other provider gets its own file. No token
-  // issued to one provider is ever handed to another provider's client.
-  const connectionFileFor = (providerId) => providerId === defaultProviderId
+  // Connections are scoped per provider: no token issued to one provider is
+  // ever handed to another provider's client.
+  // Only the canonical provider keeps the legacy filename. With an extensible
+  // registry, providerIds[0] can be the default provider (e.g. 'alpha'); its
+  // credentials must live in the same provider-scoped file every reader uses.
+  const connectionFileFor = (providerId) => providerId === DEFAULT_PROVIDER_ID
     ? CONNECTION_FILE
     : `connection_${providerId}.json`;
   // In-flight refreshes are coalesced per provider so concurrent callers cannot
   // double-spend a single-use rotating refresh token.
   const refreshPromises = new Map();
-  // Cache per provider; `null` means "fetched but unavailable", `undefined`
-  // (absent) means "not fetched yet".
+  // Cache per provider successful catalogs only. A failed fetch is NOT cached:
+  // the next request retries, so a recovered catalog restores effort support.
   const catalogCache = new Map();
 
+  // null == "catalog unavailable / no verified effort list" (distinct from []
+  // == "verified: this model supports no efforts").
   async function effortsFor(providerId, slug) {
     if (!catalogCache.has(providerId)) {
       const cat = providers[providerId]?.catalog ?? {};
@@ -1407,6 +1446,7 @@ export function createCompanion(options = {}) {
         providerKey: cat.providerKey,
         timeoutMs: catalogTimeoutMs,
       });
+      if (models === null) return null;
       catalogCache.set(providerId, models);
     }
     return effortsFromCatalog(catalogCache.get(providerId), slug);
@@ -1582,8 +1622,13 @@ export function createCompanion(options = {}) {
     let effectiveEffort;
     if (effort !== undefined && effort !== null && effort !== 'default') {
       const efforts = await effortsFor(selectedProvider, chosen);
-      if (!efforts.includes(effort)) throw new CompanionError('invalid_model_selection');
-      effectiveEffort = effort;
+      if (efforts === null) {
+        // Catalog unavailable: omit the unverified override and still infer.
+        effectiveEffort = undefined;
+      } else {
+        if (!efforts.includes(effort)) throw new CompanionError('invalid_model_selection');
+        effectiveEffort = effort;
+      }
     }
 
     // The local session caches the personality snapshot (read once per opaque
@@ -1697,7 +1742,7 @@ export function createCompanion(options = {}) {
               provider: providerId,
               slug: m.slug,
               displayName: m.displayName,
-              efforts,
+              efforts: efforts ?? [],
               defaultEffort: null,
             });
           }
@@ -1985,7 +2030,10 @@ export function createCompanion(options = {}) {
         ...(model ? { model } : {}),
         savedAt: new Date(nowMs()).toISOString(),
       };
-      await storage.set(CONNECTION_FILE, connection);
+      // Credentials go to the SAME provider-scoped file every reader uses.
+      // With an extensible registry the default provider may be providerIds[0]
+      // instead of `chatgpt`, so a hardcoded connection.json would be orphaned.
+      await storage.set(connectionFileFor(defaultProviderId), connection);
       await storage.delete(REGISTRATION_FILE);
       return { connected: true, ...(identity.email ? { email: identity.email } : {}), ...(model ? { model } : {}) };
     } finally {
