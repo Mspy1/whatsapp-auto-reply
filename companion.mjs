@@ -1921,7 +1921,22 @@ export function createCompanion(options = {}) {
       }
       emitLog('companion.seed.accepted');
       if (isDisconnected()) return;
+      // A seed REPLACES the whole history tail, so it must never land between
+      // /reply reading its prompt context and that reply appending its own
+      // turns. Take the SAME bounded lock as /reply, passing this request's
+      // disconnect/abort predicate: a seed arriving mid-inference waits its
+      // turn instead of corrupting memory or duplicating the answered row.
+      // The userscript posts the seed as its own request and waits for it to
+      // settle before generating, so the two never deadlock each other.
+      let releaseSeed;
+      try { releaseSeed = await acquire(isDisconnected); }
+      catch (err) {
+        if (err?.code === 'busy' && !isDisconnected()) fail('busy', 429);
+        return;
+      }
+      if (!releaseSeed) return; // dropped from the queue after the client disconnected
       try {
+        if (isDisconnected()) return;
         await replaceSeededHistory(
           storage,
           seedValidated.value.conversationId,
@@ -1932,6 +1947,8 @@ export function createCompanion(options = {}) {
         if (!isDisconnected()) send(200, { ok: true });
       } catch {
         if (!isDisconnected()) fail('internal', 500);
+      } finally {
+        releaseSeed();
       }
       return;
     }
@@ -2187,6 +2204,13 @@ export function createCompanion(options = {}) {
       // instead of `chatgpt`, so a hardcoded connection.json would be orphaned.
       await storage.set(connectionFileFor(defaultProviderId), connection);
       await storage.delete(REGISTRATION_FILE);
+      // A fresh sign-in replaces the grant at the provider, so every rotated
+      // token tracked from the previous session is obsolete. Leave it tracked
+      // and a later signOut() would treat it as a live grant and could report
+      // remoteRevoked:false when its revoke fails. Clear only AFTER the new
+      // connection is committed so a failed sign-in cannot discard a still-live
+      // rotated grant that signOut must revoke.
+      rotatedGrants.clear();
       return { connected: true, ...(identity.email ? { email: identity.email } : {}), ...(model ? { model } : {}) };
     } finally {
       listener.close();

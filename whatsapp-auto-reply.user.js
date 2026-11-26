@@ -71,11 +71,12 @@
  *    inside button[aria-label="Send"]) are rechecked. The captured button
  *    reference is clicked without requerying. Insertion uses the browser's
  *    native insertText command on the confirmed active editable; there is no
- *    blind textContent fallback. No bounded async Send-mount wait is used: if
- *    the control is absent at the final check the exact own draft is cleared
- *    and the send is abandoned. Live caveat: builds that mount Send only after
- *    a React commit can miss a reply; a later message still works, but that
- *    single reply is not retried.
+ *    blind textContent fallback. A bounded async Send-mount wait is used:
+ *    waitForSendControl() rechecks the rendered control via watchFooter plus
+ *    a 2s timer deadline, and a bounded inter-part wait rechecks before the
+ *    next part. If the control never appears, the exact own draft is cleared
+ *    and that reply is abandoned (never blindly retried); a later message
+ *    still works.
  *  - Live DOM evidence not verified: rendered times vs. true server send time;
  *    background-tab throttling can delay detection and missing DOM fails shut.
  *  - Self-test: "Test Mesajı Yolla" injects one purpose-built synthetic row
@@ -439,6 +440,11 @@
     sendWaitDeadline: 0,
     sendConfirmDeadline: 0,
     sendConfirmTimer: null,
+    // Single bounded owner of a swallowed FINAL Send draft. finishPending()
+    // clears state.pending before the post-send monitor resolves, so this slot
+    // keeps the exact text + editable reachable by cancelPending()/stopTimer()
+    // until the click is confirmed, the deadline fires, or a cancel lands.
+    postSendDraft: null, // { token, editable, text, timer } — one at a time
     userTyping: false,
     composing: false,
     programmaticInsert: false,
@@ -1458,7 +1464,7 @@
     for (var i = 0; i < ids.length; i++) state.processed.add(ids[i]);
     trimProcessed();
   }
-  function stopTimer() {
+  function stopTimer(keepPostSend) {
     var pending = state.pending;
     if (pending) {
       ['timer', 'draftTimer', 'sendTimer', 'partTimer', 'insertWatchTimer'].forEach(function (key) {
@@ -1476,6 +1482,11 @@
       try { clearTimeout(state.sendConfirmTimer); } catch (e) { /* noop */ }
       state.sendConfirmTimer = null;
     }
+    // The swallowed-final-draft monitor is armed by finishPending(); cancel,
+    // disable and re-Enable must be able to reach and stop its timer. Only
+    // finishPending() passes keepPostSend, so it does not kill the monitor it
+    // has just started.
+    if (!keepPostSend) clearPostSendDraft(false);
     // A stale deadline would abort the NEXT reply's first draft attempt.
     state.sendWaitDeadline = 0;
     state.sendConfirmDeadline = 0;
@@ -1672,6 +1683,12 @@
     // `input` commit. finishPending() seeds this grace; cancel must too, or
     // that late commit is mistaken for user typing and leaves the draft stuck.
     rememberFinishedOwnTexts(pending);
+    // The final part's click can be swallowed: finishPending() already released
+    // state.pending, so postSendDraft is the only remaining owner of that exact
+    // draft. Clear it BEFORE stopping timers (otherwise the monitor's epoch
+    // guard would silently return and strand the reply). Exact-text matching
+    // means genuine user text is never removed.
+    clearPostSendDraft(true);
     stopTimer(); // clear every timer while the pending object is still reachable
     state.pending = null;
     // Under keepBatch the open window's texts are still owed one reply; the
@@ -2441,7 +2458,10 @@
     rememberFinishedOwnTexts(state.pending);
     if (reason && state.testRowId) removeTestRow('Test message failed: ' + reasonText(reason));
     else removeTestRow('');
-    stopTimer();
+    // Keep a just-armed post-send monitor: afterPartSent() starts it before
+    // calling this, and stopTimer() would otherwise kill its bounded check.
+    // An ordinary finish owns no monitor, so this is a no-op there.
+    stopTimer(true);
     state.pending = null;
     // A reasonless finish is a completed reply: it resolves a cancellation
     // reported earlier (e.g. disable/pairing/user-typing), so the status must
@@ -2460,6 +2480,24 @@
     state.lastError = reason;
     logEvent('generation-error', reason);
     finishPending(reason);
+  }
+
+  // Drop the single post-send draft slot. `clearDom` is true only on a cancel:
+  // the monitor's own deadline clears the exact draft at its call site, and a
+  // confirmed send has nothing left to remove. Either way the timer is stopped
+  // and the editable reference released, so the slot is always bounded.
+  function clearPostSendDraft(clearDom) {
+    var owned = state.postSendDraft;
+    if (!owned) return null;
+    state.postSendDraft = null;
+    if (owned.timer) {
+      try { clearTimeout(owned.timer); } catch (e) { /* noop */ }
+      owned.timer = null;
+    }
+    if (clearDom && typeof owned.text === 'string' && owned.text) {
+      clearOwnDraftSmart(owned.editable, owned.text); // exact text/double only
+    }
+    return owned;
   }
 
   // Cleanup after a cancel/finished generation must also remove an exact
@@ -2619,17 +2657,31 @@
 
   // Single-part sends finish immediately (legacy behaviour) but still get a
   // bounded post-click check: an unconsumed exact draft is cleared and reported.
+  // Ownership of that draft lives in state.postSendDraft until the click is
+  // confirmed, so cancelPending() can clear it even though finishPending()
+  // already released state.pending.
   function monitorSentDraft(token, editable, reply, isTest) {
     var deadline = Date.now() + SEND_CONFIRM_TIMEOUT_MS; // local, never shared with confirmSend
-    var timer = null;
+    clearPostSendDraft(false); // one bounded owner: a later send supersedes an older one
+    var owned = { token: token, editable: editable, text: reply, timer: null };
+    state.postSendDraft = owned;
     function attempt() {
-      timer = null;
+      owned.timer = null;
       // The caller clears state.pending before monitoring a consumed draft;
       // only the generation token and any still-live pending token matter.
-      if (token !== state.epoch || (state.pending && state.pending.token !== token)) return;
-      if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) return;
+      if (token !== state.epoch || (state.pending && state.pending.token !== token)) {
+        // A cancel/disable already cleared our exact text; just release the slot.
+        clearPostSendDraft(false);
+        return;
+      }
+      if (state.postSendDraft !== owned) return;
+      if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) {
+        clearPostSendDraft(false); // consumed: nothing is owned any more
+        return;
+      }
       if (Date.now() >= deadline) {
         var cleared = clearOwnDraftSmart(editable, reply);
+        clearPostSendDraft(false);
         state.lastError = 'send-not-confirmed';
         // afterPartSent() publishes the self-test success optimistically. Rewrite
         // it to the mapped failure when the final click was never confirmed, so
@@ -2645,7 +2697,7 @@
         if (cleared) pumpQueue();
         return;
       }
-      timer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
+      owned.timer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
     }
     attempt();
   }
@@ -3283,6 +3335,12 @@
           state.identitySuspended = false;
           state.paused = false;
           state.lastError = '';
+          // cancelPending('identity-failure') published a cancellation while
+          // the transient failure was visible. Recovery worked through it, so
+          // the panel must not keep showing "Cancelled:" while AI is ON. Only
+          // this verified recovery path clears it; real user-visible
+          // cancellations keep their status.
+          state.lastCancelReason = '';
           markAndRebaseline(ids); // never replay history seen during the pause
           render();
           return;

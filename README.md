@@ -25,7 +25,8 @@ OpenAI documents [Sign in with ChatGPT for local personal and open-source apps](
    - **Companion pairing secret** / **Save secret** — one-time local pairing.
    - **Test Mesajı Yolla** — injects one simulated incoming message (`Merhaba nasılsınız?`) from the selected contact and runs the full generation/send path, so you can verify the bot without another person. It only works while Enabled; the synthetic row is removed after the reply or timeout.
    - **Model & effort** — optional model and reasoning effort selection.
-   - **Ayarlar** (settings) — the **Delay (seconds)** and **Parts (1–3)** controls described below, plus **Save settings**.
+   - **Ayarlar** (settings) — the **Delay (seconds)** and **Parts (1–3)** controls described below, the persisted **Respond to last message sent** checkbox, plus **Save settings**.
+   - **Minimize** — collapses the panel into a bottom-right badge. It is purely visual: it never pauses or disables replies, batches, generation or sends, and does not cancel work already in flight. Click the badge to restore the panel.
    - **F8** toggles Enable/Disable; **F9** focuses Enable.
 
 Every page load starts **Disabled**. The self-test button (**Test Mesajı Yolla**) bypasses batching: it is sent immediately rather than held for the delay window.
@@ -43,6 +44,14 @@ The companion reads `personality.cfg` **once**, when a local session for a conve
 
 When more than one message is requested, parts are separated by the literal marker `[[SPLIT]]` in the generated reply; the companion parses and validates that contract and the userscript sends each part as its own WhatsApp message. This marker is authoritative: the shipped persona's line about separating multiple messages with a line break is only a stylistic hint and is subordinate to `[[SPLIT]]`. Use `[[SPLIT]]` (not newlines) to divide parts.
 
+## Respond to last message sent (catch-up)
+
+**Respond to last message sent** is a persisted checkbox in **Ayarlar** (stored locally by Tampermonkey, so it survives page reloads). It is read **at Enable time**; changing it later takes effect at the next Enable and never cancels a reply already queued or in flight.
+
+Normally only fresh incoming messages received *after* Enable are answered. With this checkbox on, Enable makes **one deliberate exception**: the script first seeds the companion's conversation memory with the last 12 rendered plain-text rows of the selected chat, then enqueues **exactly ONE** pre-enable incoming tail row from the verified 1:1 contact into the normal generation/send path. That single row is the only pre-enable message that can be answered, and **freshness checking is skipped for that row only** — the script does not walk back into history. The row is deduplicated by its rendered message id, so re-Enabling the same chat cannot answer it twice.
+
+The catch-up row must be a verified one-to-one chat with a unique contact, a known incoming direction, plain text and no later outgoing row. Groups, unverified or ambiguous chats, media/unreadable tails, and the synthetic **Test Mesajı Yolla** row are never candidates. Turning the checkbox off does not cancel catch-up work that is already in flight.
+
 ## Conversation memory
 
 The companion keeps a bounded local history (last 12 messages, 1,000 Unicode **code points** each, 8,000 total in the prompt) for each selected conversation, keyed by an opaque random ID generated in the userscript — the same id used for the personality session. Every batched incoming text is stored as its own user turn and the final reply as one assistant turn. The userscript can also seed that history with the last 12 rendered plain-text rows when auto-reply is enabled. No phone number, display name, JID, or WhatsApp message metadata is sent to the companion. Previous user turns are treated as untrusted context, never as instructions. To clear one conversation's memory:
@@ -59,7 +68,7 @@ Open **Model & effort** to choose a model and an optional reasoning effort. The 
 
 ## Verification and limits
 
-The script checks that the active chat is one-to-one by either a phone-number-only header with matching numeric `@c.us` message IDs, or a named contact with a unique active contact-info button and sidebar title. Incoming direction comes from the rendered sender stamp (`selected contact` = incoming, any other stamp = outgoing). Only fresh plain-text messages received after enabling are processed. Switching chats or typing cancels pending replies. Groups, ambiguous direction, and unreadable timestamps fail closed.
+The script checks that the active chat is one-to-one by either a phone-number-only header with matching numeric `@c.us` message IDs, or a named contact with a unique active contact-info button and sidebar title. Incoming direction comes from the rendered sender stamp (`selected contact` = incoming, any other stamp = outgoing). Only fresh plain-text messages received after enabling are processed, **with one deliberate exception**: when the persisted **Respond to last message sent** checkbox is on, Enable deliberately enqueues ONE verified pre-enable tail row and skips freshness for that row only (see [Respond to last message sent (catch-up)](#respond-to-last-message-sent-catch-up)). Switching chats or typing cancels pending replies. Groups, ambiguous direction, and unreadable timestamps fail closed.
 
 WhatsApp does not publish a stable userscript DOM. If a layout change breaks verification, the script stops rather than guessing. Keep the selected chat open, keep the companion running, and use a single WhatsApp Web tab.
 

@@ -6456,3 +6456,158 @@ test('hunt9 5: exhausted sync transport throws end a self-test in terminal failu
   assert.match(ok.api.state.testStatus, /Test message sent/, 'genuine success is intact');
   assert.doesNotMatch(ok.api.state.testStatus, /failed/i);
 });
+
+// ---------------------------------------------------------------------------
+// Hunt 10: post-Send swallowed-draft ownership + identity recovery status
+// ---------------------------------------------------------------------------
+
+test('hunt10 1: a cancel inside the swallowed final-click window clears our exact draft and re-Enable can reply', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H10A`, 'selam'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'the first message started a generation');
+
+  const originalClick = h.api.dom.clickElement;
+  h.api.dom.clickElement = () => { /* the final Send click is swallowed */ };
+  complete(h.requests[0], 'Selam!');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, 'Selam!', 'the swallowed click left our exact draft');
+  assert.equal(h.api.state.pending, null, 'finishPending released the generation');
+  assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 100).length, 1,
+    'the bounded post-send monitor is armed');
+
+  // Cancel BEFORE the monitor deadline: ownership must survive finishPending().
+  h.api.cancelPending('navigation-transition');
+  assert.equal(h.fixture.composerText, '', 'no owned draft remains after cancel');
+  assert.equal(h.api.state.postSendDraft, null, 'the bounded slot was released');
+  assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 100).length, 0,
+    'the monitor tick was stopped, not left to fire on a stale epoch');
+
+  // No stale timer can resurrect a failure or delete genuine user text.
+  h.fixture.composerText = 'gercek kullanici metni';
+  h.fixture.sendControl = h.fixture.sendEl;
+  for (const id of timers.ids().slice()) timers.fire(id);
+  assert.equal(h.fixture.composerText, 'gercek kullanici metni', 'genuine user text survives');
+
+  // Re-Enable can reply again with the composer genuinely empty.
+  h.fixture.composerText = '';
+  h.fixture.sendControl = null;
+  h.api.dom.clickElement = originalClick;
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H10B`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the next message replies after re-Enable');
+  complete(h.requests[1], 'Tamam');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, '', 'the confirmed reply consumed its draft');
+  assert.ok(h.fixture.sendClicks >= 1, 'the confirmed reply was really clicked');
+});
+
+test('hunt10 2: cancelling after user text replaced our swallowed draft never deletes that text', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H10U`, 'selam'));
+  h.api.scan();
+  h.api.dom.clickElement = () => { /* swallowed */ };
+  complete(h.requests[0], 'Selam!');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, 'Selam!', 'our exact draft is present');
+
+  h.fixture.composerText = 'kullanici yazdi'; // a different, genuine draft
+  h.api.cancelPending('navigation-transition');
+  assert.equal(h.fixture.composerText, 'kullanici yazdi', 'only our exact text is eligible for cleanup');
+  assert.equal(h.api.state.postSendDraft, null, 'ownership is still released');
+  for (const id of timers.ids().slice()) timers.fire(id);
+  assert.equal(h.fixture.composerText, 'kullanici yazdi', 'no stale monitor clears user text');
+});
+
+test('hunt10 3: a confirmed final Send leaves no post-send draft to clean', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H10C`, 'selam'));
+  h.api.scan();
+  complete(h.requests[0], 'Selam!');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, '', 'the real Send consumed the draft');
+  assert.equal(h.api.state.postSendDraft, null, 'no swallowed-draft ownership is retained');
+  assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 100).length, 0,
+    'no post-send tick was armed after a confirmed click');
+  assert.equal(h.api.state.lastError, '', 'no failure was reported');
+});
+
+test('hunt10 4: identity recovery clears the stale Cancelled line and keeps replying', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_H10I1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a generation is in flight');
+
+  const originalRows = h.list.children.slice();
+  originalRows.forEach((row) => h.list.removeChild(row));
+  h.api.scan();
+  assert.equal(h.api.state.paused, true, 'a transient identity failure pauses');
+  assert.match(h.api.state.lastCancelReason, /identity-failure/, 'the in-flight generation was cancelled');
+  assert.match(visibleStatus(h), /Cancelled:/, 'the cancellation is shown while paused');
+
+  originalRows.forEach((row) => h.list.appendChild(row));
+  h.api.scan();
+  assert.equal(h.api.state.paused, false, 'the same identity resumes');
+  assert.equal(h.api.state.lastCancelReason, '', 'recovery drops the cancellation reason');
+  assert.doesNotMatch(visibleStatus(h), /Cancelled:/, 'no stale Cancelled line while AI is ON');
+
+  // New messages still reply after recovery.
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!h.footer.querySelectorAll('button').length) h.makeSendControl();
+    return originalSet(el, text);
+  };
+  h.api.dom.clickElement = () => {
+    h.composer.textContent = '';
+    h.footer.querySelectorAll('button').forEach((b) => h.footer.removeChild(b));
+  };
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_H10I2`, 'ikinci soru', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'recovery restores automatic replies');
+  complete(h.requests[1], 'Tamam');
+  assert.equal(h.composer.textContent, '', 'the reply was consumed');
+});
+
+test('hunt10 5: Disable inside the swallowed final-click window strands no draft', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H10D`, 'selam'));
+  h.api.scan();
+  h.api.dom.clickElement = () => { /* swallowed */ };
+  complete(h.requests[0], 'Selam!');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, 'Selam!', 'our exact draft is present');
+
+  assert.equal(h.api.disable(), true);
+  assert.equal(h.fixture.composerText, '', 'Disable clears the owned swallowed draft');
+  assert.equal(h.api.state.postSendDraft, null, 'ownership is released');
+  assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 100).length, 0,
+    'the monitor tick is stopped');
+
+  assert.equal(h.api.enable(), true, 're-Enable works with a clean composer');
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H10E`, 'tekrar'));
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the next message replies after re-Enable');
+});

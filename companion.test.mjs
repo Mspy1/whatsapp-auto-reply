@@ -3396,6 +3396,242 @@ describe('activation context seeding (task 10)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// hunt10-fix: /session/seed shares the bounded inference lock with /reply. A
+// seed replaces the whole history tail, so it must never land between a reply
+// reading its prompt context and that reply appending its own turns.
+// ---------------------------------------------------------------------------
+describe('hunt10-fix: seed/reply history serialization', () => {
+  const H10_SECRET = 'h10'.padEnd(43, 's');
+  const H10_CID = 'h10seedserialization00000000001';
+  const seedBodyH10 = (messages) => ({ conversationId: H10_CID, messages });
+  const headersH10 = () => authHeader(H10_SECRET);
+
+  function spiedStorage() {
+    const base = connectedStorage();
+    const writes = [];
+    return {
+      writes,
+      async get(name) { return base.get(name); },
+      async delete(name) { return base.delete(name); },
+      async set(name, value) {
+        await base.set(name, value);
+        if (name === historyFileName(H10_CID)) writes.push(structuredClone(value.turns));
+      },
+    };
+  }
+
+  test('hunt10-fix 1: a seed arriving mid-inference is serialized after the reply, with no duplicated turns', async () => {
+    const storage = spiedStorage();
+    const contexts = [];
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const provider = fakeProvider({
+      async streamResponse(_token, opts) {
+        contexts.push(opts.history.slice());
+        markStarted();
+        await gate;
+        return 'reply-1';
+      },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: H10_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const reply = raw(p, {
+        headers: headersH10(),
+        body: JSON.stringify({ message: 'first question', availability: 'free', conversationId: H10_CID }),
+      });
+      await started; // reply holds the single inference slot; prompt context was []
+
+      const seed = raw(p, {
+        path: '/session/seed', headers: headersH10(),
+        body: JSON.stringify(seedBodyH10([
+          { role: 'user', text: 'seeded question' },
+          { role: 'assistant', text: 'seeded answer' },
+        ])),
+      });
+      // Give an unfixed seed a tick to land mid-inference; the fixed one is
+      // queued behind the reply on the same bounded lock.
+      await wait(20);
+      release();
+      const [replyRes, seedRes] = await Promise.all([reply, seed]);
+      assert.equal(replyRes.status, 200);
+      assert.equal(seedRes.status, 200);
+
+      // The reply saw exactly the pre-seed context.
+      assert.deepEqual(contexts, [[]]);
+      // Its persistence wrote exactly that context plus its own two turns —
+      // no seeded rows leaked into the reply's stored history.
+      assert.deepEqual(storage.writes[0], [
+        { role: 'user', content: 'first question' },
+        { role: 'assistant', content: 'reply-1' },
+      ]);
+      // The seed ran strictly AFTER the reply, so it is the final writer and
+      // the seeded tail appears exactly once (no duplicate just-answered row).
+      assert.deepEqual(storage.writes[1], [
+        { role: 'user', content: 'seeded question' },
+        { role: 'assistant', content: 'seeded answer' },
+      ]);
+      assert.deepEqual(await loadHistory(storage, H10_CID), [
+        { role: 'user', content: 'seeded question' },
+        { role: 'assistant', content: 'seeded answer' },
+      ]);
+    } finally { release(); await companion.stop(); }
+  });
+
+  test('hunt10-fix 2: a seed aborted while queued behind a reply is dropped, not applied', async () => {
+    const storage = spiedStorage();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const provider = fakeProvider({
+      async streamResponse() { markStarted(); await gate; return 'reply-1'; },
+    });
+    const companion = createCompanion({
+      port: 0, pairingSecret: H10_SECRET, storage, provider, log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const reply = raw(p, {
+        headers: headersH10(),
+        body: JSON.stringify({ message: 'q', availability: 'free', conversationId: H10_CID }),
+      });
+      await started;
+
+      let seedReq;
+      const seedDone = new Promise((resolve) => {
+        seedReq = http.request({
+          host: '127.0.0.1', port: p, method: 'POST', path: '/session/seed',
+          headers: { connection: 'close', ...headersH10() },
+        }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        seedReq.on('error', () => resolve(null));
+        seedReq.end(JSON.stringify(seedBodyH10([{ role: 'user', text: 'never applied' }])));
+      });
+      // Let an unfixed seed write mid-inference (the fixed one is queued).
+      await wait(25);
+      seedReq.destroy();
+      await wait(10); // let the server observe the disconnect
+      release();
+      assert.equal((await reply).status, 200);
+      await seedDone;
+
+      assert.deepEqual(await loadHistory(storage, H10_CID), [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: 'reply-1' },
+      ], 'the aborted seed never replaced the reply history');
+
+      // The slot was released: a later sequential seed still works (no deadlock).
+      const ok = await raw(p, {
+        path: '/session/seed', headers: headersH10(),
+        body: JSON.stringify(seedBodyH10([{ role: 'user', text: 'after abort' }])),
+      });
+      assert.equal(ok.status, 200);
+      assert.deepEqual(await loadHistory(storage, H10_CID), [
+        { role: 'user', content: 'after abort' },
+      ]);
+    } finally { release(); await companion.stop(); }
+  });
+
+  test('hunt10-fix 3: the userscript sequential seed-then-reply flow still sees the seeded context', async () => {
+    const seen = [];
+    const storage = connectedStorage();
+    const companion = createCompanion({
+      port: 0, pairingSecret: H10_SECRET, storage,
+      provider: fakeProvider({
+        async streamResponse(_token, opts) { seen.push(opts.history.slice()); return 'reply-1'; },
+      }),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const p = companion.address().port;
+      const seed = await raw(p, {
+        path: '/session/seed', headers: headersH10(),
+        body: JSON.stringify(seedBodyH10([{ role: 'user', text: 'context from before enabling' }])),
+      });
+      assert.equal(seed.status, 200); // seed settles on its own request
+      const reply = await raw(p, {
+        headers: headersH10(),
+        body: JSON.stringify({ message: 'new', availability: 'free', conversationId: H10_CID }),
+      });
+      assert.equal(reply.status, 200);
+      assert.deepEqual(seen, [[{ role: 'user', content: 'context from before enabling' }]]);
+      assert.deepEqual(await loadHistory(storage, H10_CID), [
+        { role: 'user', content: 'context from before enabling' },
+        { role: 'user', content: 'new' },
+        { role: 'assistant', content: 'reply-1' },
+      ]);
+    } finally { await companion.stop(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hunt10-fix: a successful re-sign-in replaces the provider grant, so the
+// rotated token tracked from the previous session is obsolete and must not be
+// treated as a live revocation candidate at the next sign-out.
+// ---------------------------------------------------------------------------
+describe('hunt10-fix: sign-in clears obsolete rotated grants', () => {
+  const H10_SECRET = 'h10signin'.padEnd(43, 'g');
+  const headersH10 = () => authHeader(H10_SECRET);
+
+  test('hunt10-fix 4: rotate -> sign-in -> signOut revokes only the new grant', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000; // force a rotation on the /reply path
+    await storage.set('connection.json', conn);
+
+    const revoked = [];
+    const provider = fakeProvider({
+      async refreshToken() {
+        return { accessToken: 'at-rotated', refreshToken: 'rt-obsolete-rotated', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+      async exchangeCode() {
+        return { accessToken: 'at-new', refreshToken: 'rt-new-signin', idToken: 'it-new', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+      async revoke({ refreshToken }) {
+        revoked.push(refreshToken);
+        // The rotated grant from the previous session is obsolete; a provider
+        // may reject it. Only the fresh sign-in grant must count as live.
+        if (refreshToken === 'rt-obsolete-rotated') throw new CompanionError('revocation_failed');
+        return true;
+      },
+    });
+    const companion = createCompanion({
+      port: 0, redirectPort: 0, pairingSecret: H10_SECRET, storage,
+      provider, browserOpener: callbackOpener(), log: () => {},
+    });
+    try {
+      await companion.start();
+
+      // 1. Rotate the old grant via a normal /reply.
+      const res = await raw(companion.address().port, {
+        headers: headersH10(),
+        body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal((await storage.get('connection.json')).refreshToken, 'rt-obsolete-rotated');
+
+      // 2. Re-sign-in replaces it with a fresh grant.
+      const session = await companion.signIn();
+      assert.equal(session.connected, true);
+      assert.equal((await storage.get('connection.json')).refreshToken, 'rt-new-signin');
+
+      // 3. Sign-out must revoke ONLY the new grant.
+      const out = await companion.signOut();
+      assert.deepEqual(revoked, ['rt-new-signin'], 'the obsolete rotated token is not a live candidate');
+      assert.deepEqual(out, { remoteRevoked: true, hadRemoteSession: true });
+      assert.equal(await storage.get('connection.json'), null);
+    } finally { await companion.stop(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Hunt 4 fix: splitReply must use the configured reply cap (maxReplyChars),
 // not the stale 1000/500 magic numbers. A 1001-2000 char generation is valid
 // even for splitCount=1; over-limit text still falls back safely.
