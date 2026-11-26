@@ -1314,6 +1314,13 @@
     var all = Array.from(state.processed);
     state.processed = new Set(all.slice(-Math.floor(MAX_PROCESSED / 2)));
   }
+  function clearCapturedBinding() {
+    state.capturedRoot = null;
+    state.capturedHeader = null;
+    state.capturedComposer = null;
+    state.capturedHeaderAttrs = '';
+    state.capturedRowKey = '';
+  }
   function captureElements() {
     state.capturedRoot = api.dom.getMainRoot();
     state.capturedHeader = api.dom.getHeaderElement();
@@ -1327,7 +1334,6 @@
   }
   function rebaselineTime() { state.baselineAt = Date.now(); }
   function markAndRebaseline(ids) {
-    for (var observed = 0; observed < ids.length; observed++) state.observedIds.add(ids[observed]);
     state.baselineIds = ids.slice();
     state.anchor = tail(ids);
     for (var i = 0; i < ids.length; i++) state.processed.add(ids[i]);
@@ -1670,6 +1676,8 @@
       state.identityMode = '';
       state.identitySuspended = false;
       state.hardSwitch = false;
+      clearCapturedBinding(); // a new Enable must rebind; stale keys block same-name contacts
+      state.observedIds = new Set();
       state.paused = true;
       state.lastError = id.reason;
       state.lastCancelReason = ''; // a failed Enable must not show a stale cancellation
@@ -1749,7 +1757,9 @@
     state.baselineIds = [];
     state.anchor = [];
     state.processed = new Set();
+    state.observedIds = new Set();
     state.gapSeen.clear();
+    clearCapturedBinding();
     state.catchUpStatus = '';
     state.lastError = '';
     state.lastBlocked = '';
@@ -2323,6 +2333,9 @@
     pending.ownDraft = '';
     pending.draftEditable = null;
     if (index + 1 >= parts.length) {
+      // Single/final part: the click can be swallowed by React. Monitor the
+      // exact draft after pending is cleared and report send-not-confirmed.
+      monitorSentDraft(token, editable, reply);
       removeTestRow('Test message sent');
       finishPending('');
       return;
@@ -2842,6 +2855,7 @@
       return null; // opaque IDs only for the explicitly selected named contact
     }
     state.processed.add(row.id); // only once the row is fully eligible
+    state.observedIds.add(row.id);
     trimProcessed();
     enqueueMessage(row.text.trim(), state.conversationId, isTestFresh(row));
     return null;
@@ -2850,7 +2864,6 @@
   function scan() {
     var rows = api.dom.getRenderedRows();
     var ids = rows.map(function (r) { return r.id; });
-    var priorObserved = new Set(state.observedIds);
     var identity = resolveIdentity();
 
     if (state.selectedKey) {
@@ -2926,10 +2939,8 @@
         for (var v = 0; v < virtualNew.length; v++) {
           // These rows extend a still-visible anchored tail: provably new.
           virtualSkip = processCandidate(virtualNew[v],
-            !priorObserved.has(virtualNew[v].id) &&
             overlapBaseline.indexOf(virtualNew[v].id) === -1) || virtualSkip;
         }
-        for (var ov = 0; ov < ids.length; ov++) state.observedIds.add(ids[ov]);
         if (!state.lastBlocked && virtualSkip) state.lastBlocked = skipDiagnostic(virtualSkip);
         if (!state.pending && state.queue.length) pumpQueue();
         render();
@@ -2942,13 +2953,14 @@
       for (var f = 0; f < rows.length; f++) {
         // No anchor survived: same-minute stamps stay strictly rejected here.
         if (eligibleFresh(rows[f], false) && !state.processed.has(rows[f].id) &&
-            !state.gapSeen.has(rows[f].id) && !priorObserved.has(rows[f].id)) {
+            !state.gapSeen.has(rows[f].id)) {
           freshCandidates.push(rows[f]);
         }
       }
       markAndRebaseline(ids);
       for (var c = 0; c < freshCandidates.length; c++) {
         state.gapSeen.add(freshCandidates[c].id);
+        state.observedIds.add(freshCandidates[c].id);
         enqueueMessage(freshCandidates[c].text.trim(), state.conversationId, isTestFresh(freshCandidates[c]));
       }
       if (!state.pending && state.queue.length) pumpQueue();
@@ -2964,10 +2976,8 @@
       // Only rows after the exact anchored tail and absent from the previous
       // baseline may relax the minute-start check.
       newSkip = processCandidate(newRows[i],
-        !priorObserved.has(newRows[i].id) &&
         anchoredBaseline.indexOf(newRows[i].id) === -1) || newSkip; // first diagnostic wins
     }
-    for (var seen = 0; seen < ids.length; seen++) state.observedIds.add(ids[seen]);
     if (!state.lastBlocked && newSkip) state.lastBlocked = skipDiagnostic(newSkip);
     if (!state.pending && state.queue.length) pumpQueue(); // unblocked on a later scan (e.g. composer cleared)
     render();

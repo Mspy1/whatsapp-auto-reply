@@ -529,8 +529,9 @@ function personaForInstructions(personality) {
 }
 
 // Turkish-specific style bans only apply to a persona that is actually Turkish.
-// Other personas get a language/tone reminder with no Turkish phrases at all.
-const TURKISH_PERSONA_RE = /Türk|Türkçe|çğıöşü|WhatsApp|napıyon|bilmiyom|yazışma|günlük/i;
+// Generic app words (e.g. "WhatsApp") are NOT signals: the built-in fallback
+// persona mentions WhatsApp in English and must get the neutral reminder.
+const TURKISH_PERSONA_RE = /Türk|Türkçe|çğıöşü|napıyon|bilmiyom|yazışma|günlük/i;
 
 export function buildInstructions(availabilityNote, personality, splitCount) {
   const note = String(availabilityNote ?? '').trim().replace(/[<>]/g, '');
@@ -960,10 +961,11 @@ export async function fetchModelCatalog({
   url = MODELS_DEV_URL,
   providerKey,
   timeoutMs = LIMITS.catalogTimeoutMs,
+  signal,
 } = {}) {
   let res, data;
   try {
-    ({ res, data } = await fetchJsonWithTimeout(fetchImpl, url, { headers: { accept: 'application/json' } }, timeoutMs));
+    ({ res, data } = await fetchJsonWithTimeout(fetchImpl, url, { headers: { accept: 'application/json' } }, timeoutMs, signal));
   } catch {
     return null;
   }
@@ -973,12 +975,18 @@ export async function fetchModelCatalog({
   return provider.models;
 }
 
-/** Extract the safe effort list for a SIWC model slug from a catalog model map. */
+/**
+ * Extract the safe effort list for a SIWC model slug from a catalog model map.
+ * null == unverified (no catalog / unknown slug); [] == verified model with no
+ * supported efforts. Callers must not confuse the two: an unknown slug must not
+ * hard-fail an explicit effort request.
+ */
 export function effortsFromCatalog(models, slug) {
-  if (!isObject(models) || typeof slug !== 'string') return [];
+  if (!isObject(models) || typeof slug !== 'string') return null;
   const entry = models[slug] ?? Object.values(models).find(
     (m) => isObject(m) && typeof m.id === 'string' && m.id.toLowerCase() === slug.toLowerCase(),
   );
+  if (!entry) return null;
   const capabilities = isObject(entry) ? entry.capabilities : null;
   const reasoning = isObject(capabilities) ? capabilities.reasoning : null;
   if (!isObject(reasoning) || reasoning.supported !== true || !Array.isArray(reasoning.effort)) return [];
@@ -1435,17 +1443,25 @@ export function createCompanion(options = {}) {
   // the next request retries, so a recovered catalog restores effort support.
   const catalogCache = new Map();
 
+  // One place resolves a provider's catalog config. `signal` is optional:
+  // /reply has no request deadline here, while /models passes its own signal
+  // so a hanging catalog is bounded by the client and cannot pile up fetches.
+  function catalogForProvider(providerId, signal) {
+    const cat = providers[providerId]?.catalog ?? {};
+    return fetchModelCatalog({
+      fetchImpl: cat.fetchImpl ?? catalogFetch,
+      url: cat.url,
+      providerKey: cat.providerKey,
+      timeoutMs: catalogTimeoutMs,
+      signal,
+    });
+  }
+
   // null == "catalog unavailable / no verified effort list" (distinct from []
   // == "verified: this model supports no efforts").
   async function effortsFor(providerId, slug) {
     if (!catalogCache.has(providerId)) {
-      const cat = providers[providerId]?.catalog ?? {};
-      const models = await fetchModelCatalog({
-        fetchImpl: cat.fetchImpl ?? catalogFetch,
-        url: cat.url,
-        providerKey: cat.providerKey,
-        timeoutMs: catalogTimeoutMs,
-      });
+      const models = await catalogForProvider(providerId);
       if (models === null) return null;
       catalogCache.set(providerId, models);
     }
@@ -1621,6 +1637,9 @@ export function createCompanion(options = {}) {
     // two-key requests never depend on the public catalog (and stay hermetic).
     let effectiveEffort;
     if (effort !== undefined && effort !== null && effort !== 'default') {
+      // An impossible level is a bad selection. A valid-but-unverified level
+      // (unknown catalog slug) is different: it is dropped, not rejected.
+      if (!EFFORT_SET.has(effort)) throw new CompanionError('invalid_model_selection');
       const efforts = await effortsFor(selectedProvider, chosen);
       if (efforts === null) {
         // Catalog unavailable: omit the unverified override and still infer.
@@ -1736,13 +1755,16 @@ export function createCompanion(options = {}) {
             throw err;
           }
           const list = await clientFor(providerId).listModels(token, { signal: controller.signal });
+          // ONE bounded catalog fetch per provider per request, with the
+          // request abort signal. A hanging catalog costs at most one timeout
+          // per provider, not one per model (N x 8s previously).
+          const catalog = await catalogForProvider(providerId, controller.signal);
           for (const m of list) {
-            const efforts = await effortsFor(providerId, m.slug);
             models.push({
               provider: providerId,
               slug: m.slug,
               displayName: m.displayName,
-              efforts: efforts ?? [],
+              efforts: effortsFromCatalog(catalog, m.slug) ?? [],
               defaultEffort: null,
             });
           }

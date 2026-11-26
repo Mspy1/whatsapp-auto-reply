@@ -1231,7 +1231,67 @@ describe('model catalog and effort options (hermetic)', () => {
     assert.deepEqual(effortsFromCatalog(payload['openai-chatgpt'].models, 'gpt-mini'), ['low', 'medium', 'high']);
     assert.deepEqual(effortsFromCatalog(payload['openai-chatgpt'].models, 'gpt-max'), EFFORT_VALUES.slice());
     assert.deepEqual(effortsFromCatalog(payload['openai-chatgpt'].models, 'no-reasoning'), []);
-    assert.deepEqual(effortsFromCatalog(payload['openai-chatgpt'].models, 'unknown-slug'), []);
+    assert.equal(effortsFromCatalog(payload['openai-chatgpt'].models, 'unknown-slug'), null);
+  });
+
+  test('unknown catalog slug is unverified (null), so explicit effort is omitted and reply proceeds', async () => {
+    const payload = catalogPayload({ 'gpt-mini': catalogModel(['high']) });
+    const models = payload['openai-chatgpt'].models;
+    assert.equal(effortsFromCatalog(models, 'brand-new'), null, 'absent slug is not a verified empty list');
+    assert.equal(effortsFromCatalog(null, 'gpt-mini'), null, 'unavailable catalog is unverified');
+    const none = catalogPayload({ 'no-effort': catalogModel([], false) })['openai-chatgpt'].models;
+    assert.deepEqual(effortsFromCatalog(none, 'no-effort'), [], 'a present model with no efforts is verified []');
+
+    let body;
+    const client = createProviderClient({
+      fetchImpl: async (url, opts) => {
+        if (url.endsWith('/responses')) {
+          body = JSON.parse(opts.body);
+          return sseResponse([
+            { type: 'response.output_text.delta', delta: 'ok' },
+            { type: 'response.completed' },
+          ]);
+        }
+        throw new Error('unexpected provider call');
+      },
+    });
+    const provider = {
+      ...fakeProvider({ async listModels() { return [{ slug: 'brand-new', displayName: 'Brand New' }]; } }),
+      streamResponse: client.streamResponse,
+    };
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: 'f'.repeat(43),
+      storage: connectedStorage(),
+      provider,
+      catalogFetch: catalogFetchFor(payload),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const r = await raw(companion.address().port, {
+        headers: authHeader('f'.repeat(43)),
+        body: JSON.stringify({ message: 'hi', availability: 'free', model: 'brand-new', effort: 'high' }),
+      });
+      assert.equal(r.status, 200);
+      assert.equal(body.reasoning, undefined);
+    } finally { await companion.stop(); }
+  });
+
+  test('fetchModelCatalog forwards an external abort signal', async () => {
+    const ac = new AbortController();
+    let seenSignal;
+    const fetchImpl = (_url, opts) => new Promise((_resolve, reject) => {
+      seenSignal = opts.signal;
+      opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    const pending = fetchModelCatalog({ fetchImpl, signal: ac.signal, timeoutMs: 200 });
+    assert.ok(seenSignal instanceof AbortSignal);
+    ac.abort();
+    // Assert immediately: without signal forwarding this internal signal is
+    // still live and only the timeout would abort it later.
+    assert.equal(seenSignal.aborted, true, 'the external abort reaches the catalog fetch');
+    assert.equal(await pending, null);
   });
 
   test('fetchModelCatalog returns null (not a throw) when the catalog is unavailable', async () => {
@@ -1239,7 +1299,7 @@ describe('model catalog and effort options (hermetic)', () => {
     assert.equal(down, null);
     const bad = await fetchModelCatalog({ fetchImpl: async () => Response.json({ nope: true }), providerKey: 'openai-chatgpt' });
     assert.equal(bad, null);
-    assert.deepEqual(effortsFromCatalog(down, 'any'), []);
+    assert.equal(effortsFromCatalog(down, 'any'), null);
   });
 
   test('reasoning.effort is added only for a valid, non-default effort', () => {
@@ -1367,6 +1427,43 @@ describe('GET /models protocol (hermetic)', () => {
       assert.equal(r.status, 200);
       assert.ok(JSON.parse(r.body).models.every((m) => Array.isArray(m.efforts) && m.efforts.length === 0));
     } finally { if (companion) await companion.stop(); }
+  });
+
+  test('/models fetches the catalog once for all models and honors abort', async () => {
+    let calls = 0;
+    let catalogSignal;
+    const catalogFetch = (_url, opts) => {
+      calls += 1;
+      catalogSignal = opts.signal;
+      return new Promise((_resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    };
+    const models = ['a', 'b', 'c'].map((slug) => ({ slug, displayName: `Model ${slug}` }));
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: 'd'.repeat(43),
+      storage: connectedStorage(),
+      provider: fakeProvider({ async listModels() { return models; } }),
+      catalogFetch,
+      catalogTimeoutMs: 40,
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const started = Date.now();
+      const r = await raw(companion.address().port, {
+        method: 'GET', path: '/models', headers: { authorization: bearerFor('d'.repeat(43)) },
+      });
+      const elapsed = Date.now() - started;
+      assert.equal(r.status, 200);
+      const out = JSON.parse(r.body);
+      assert.equal(out.models.length, 3);
+      assert.ok(out.models.every((m) => Array.isArray(m.efforts) && m.efforts.length === 0));
+      assert.equal(calls, 1, 'the catalog is fetched once for the whole request');
+      assert.equal(catalogSignal.aborted, true, 'the catalog fetch received an abort signal');
+      assert.ok(elapsed < 2000, `response returned in ${elapsed}ms, not N x 8s`);
+    } finally { await companion.stop(); }
   });
 
   test('/models enforces host + Bearer and only GET (Allow header)', async () => {
@@ -1972,6 +2069,21 @@ describe('personality provider (task 1)', () => {
     assert.match(trFinal, /never start with Merhaba or Selam/i);
     assert.match(trFinal, /teşekkür ederim, sağ olun, siz or nasılsınız\*/i);
     assert.ok(tr.startsWith(shipped));
+  });
+
+  test('Turkish detector ignores generic app words and the built-in fallback persona', async () => {
+    for (const english of [
+      'You draft short WhatsApp replies for the user in a friendly tone.',
+      DEFAULT_PERSONALITY,
+    ]) {
+      const s = buildInstructions('note', english, 1);
+      const final = s.slice(s.indexOf('Final reminder:'));
+      assert.match(final, /follow the persona's language and tone/i);
+      assert.doesNotMatch(final, /Merhaba|Selam|teşekkür ederim|sağ olun|nasılsınız/i);
+    }
+    const shipped = (await fsp.readFile(DEFAULT_PERSONALITY_FILE, 'utf8')).replace(/\r\n?/g, '\n');
+    const tr = buildInstructions('note', shipped, 1).slice(buildInstructions('note', shipped, 1).indexOf('Final reminder:'));
+    assert.match(tr, /never start with Merhaba or Selam/i);
   });
 
   test('personality: splitReply returns requested parts and falls back to one part on invalid markers', () => {

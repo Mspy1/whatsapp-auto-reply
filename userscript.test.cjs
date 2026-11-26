@@ -4636,6 +4636,92 @@ test('re-review: same-title chat without a stable selected row key fails closed 
   assert.equal(h.requests.length, 0, 'no pending reply can target an unbound same-name chat');
 });
 
+test('regression 2: same-name re-Enable after Disable binds a different opaque chat', () => {
+  const h = makeBrowserHarness({
+    header: 'Ali Veli',
+    crypto: uuidCrypto([TEST_UUID, 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'])
+  });
+  configure(h);
+  const other = new El('div', { role: 'row', 'data-testid': 'conv-B', 'aria-selected': 'false' });
+  const otherTitle = new El('span', { title: 'Ali Veli' });
+  other.appendChild(otherTitle);
+  h.chatList.appendChild(other);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.chatBinding, 'chat-row-A');
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_A1`, 'birinci kişi', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  const pendingA = h.requests[0];
+  const idA = JSON.parse(h.requests[0].details.data).conversationId;
+
+  h.api.disable();
+  assert.equal(pendingA.aborted, true, 'old pending cannot target another chat');
+  h.chatRow.setAttribute('aria-selected', 'false');
+  other.setAttribute('aria-selected', 'true');
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.chatBinding, 'conv-B');
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_B1`, 'ikinci kişi', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 2);
+  const idB = JSON.parse(h.requests[1].details.data).conversationId;
+  assert.notEqual(idA, idB, 'distinct opaque conversation ids');
+});
+
+test('regression 2: swallowed single-part click clears draft and reports send-not-confirmed', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_SWALLOW`, 'selam'));
+  h.api.scan();
+  h.api.dom.clickElement = () => { /* swallowed click */ };
+  complete(h.requests[0], 'Selam!');
+  finishWait(h);
+  assert.equal(h.fixture.composerText, 'Selam!', 'draft is still present after the swallowed click');
+
+  let nowMs = Date.now() + 2000;
+  const RealDate = Date;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i++) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.fixture.composerText, '', 'unconsumed draft is cleared');
+  assert.match(h.api.state.lastError, /send-not-confirmed/);
+
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_NEXT`, 'sonraki'));
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the next message still generates');
+});
+
+test('regression 2: a skipped row that later gains evidence is replied once after a gap', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const id = `false_${h.jid}_RECOVER`;
+  const row = makeRow(h.jid, id, { text: '', hasText: false, incoming: true, timeISO: isoAgo(60000) });
+  h.fixture.rows.push(row);
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'no stamp/text yet: skipped');
+
+  const recovered = makeRow(h.jid, id, {
+    text: 'sonra geldi', hasText: true, incoming: true, timeISO: isoAgo(60000)
+  });
+  h.fixture.rows = [
+    makeRow(h.jid, `false_${h.jid}_OTHER`, { text: '', hasText: false, incoming: true }),
+    recovered
+  ];
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'recovered row is answered after the gap');
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'never duplicated');
+});
+
 test('re-review: sent-draft monitor runs after pending is cleared', () => {
   const source = require('node:fs').readFileSync(SCRIPT_PATH, 'utf8');
   const start = source.indexOf('function monitorSentDraft');
