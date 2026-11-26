@@ -4431,3 +4431,84 @@ test('task 10: an active synthetic self-test row is never seeded (browser DOM)',
   assert.equal(seeded.some((m) => /waar-test-/.test(m.text)), false);
   assert.equal(h.seedRequests.length, 1, 'the test row does not trigger another seed');
 });
+
+// ---------------------------------------------------------------------------
+// Reliability: same-minute appended rows and non-text photo rows.
+// ---------------------------------------------------------------------------
+
+function sameMinuteStamp(sender) {
+  const d = new Date();
+  const p = (value) => String(value).padStart(2, '0');
+  return `[${p(d.getHours())}:${p(d.getMinutes())}, ${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}] ${sender}: `;
+}
+
+test('reliability: a provably new row stamped in the activation minute still replies', () => {
+  const h = makeHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.baselineAt > 0, true);
+  const id = `false_${h.jid}_SAMEMINUTE`;
+  h.fixture.rows.push(makeRow(h.jid, id, {
+    text: 'bu dakikada geldi',
+    prePlain: sameMinuteStamp('Melih')
+  }));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a same-minute appended row is not skipped');
+  assert.equal(payloadOf(h).message, 'bu dakikada geldi');
+  assert.equal(h.api.state.paused, false);
+});
+
+test('reliability: a same-minute baseline row is still history and never replies', () => {
+  const h = makeHarness();
+  configure(h);
+  const id = `false_${h.jid}_SAMEMIN_OLD`;
+  h.fixture.rows.push(makeRow(h.jid, id, {
+    text: 'eskiden gelen',
+    prePlain: sameMinuteStamp('Melih')
+  }));
+  assert.equal(h.api.enable(), true, 'the row exists before activation');
+  assert.equal(h.api.state.baselineIds.includes(id), true);
+  h.api.scan();
+  assert.equal(h.requests.length, 0, 'a history row keeps its strict freshness rejection');
+});
+
+test('reliability: a photo row between two text rows is skipped without blocking either', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const photoId = `false_${h.jid}_PHOTO_MIDDLE`;
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_TEXT_A`, 'birinci'));
+  h.fixture.rows.push(makeRow(h.jid, photoId, {
+    text: '', hasText: false, incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_TEXT_B`, 'ikinci'));
+  h.api.scan();
+
+  assert.equal(h.requests.length, 1, 'the first text generates immediately');
+  assert.equal(payloadOf(h).message, 'birinci');
+  assert.equal(h.api.state.paused, false, 'a non-text row never pauses the chat');
+  assert.equal(h.api.state.processed.has(photoId), false, 'the photo is not marked as answered');
+
+  complete(h.requests[0], 'Birinci cevap');
+  finishWait(h);
+  assert.equal(h.requests.length, 2, 'the text AFTER the photo still generates');
+  assert.equal(payloadOf(h, 1).message, 'ikinci');
+  complete(h.requests[1], 'İkinci cevap');
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 2);
+  assert.equal(h.api.state.paused, false);
+});
+
+test('reliability: catch-up on a photo tail stays safe and enqueues nothing', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  h.api.setRespondToLast(true);
+  h.addRow(`false_${h.jid}_TEXT`, 'son yazı', { timeISO: isoAgo(3600000) });
+  h.addRow(`false_${h.jid}_PHOTO_TAIL`, null, { timeISO: isoAgo(3600000) });
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.requests.length, 0, 'a media tail is not a catch-up candidate');
+  assert.equal(h.api.catchUpLastMessage(), 'ambiguous');
+  assert.match(visibleStatus(h), /could not be verified/i);
+  assert.equal(h.api.state.paused, false);
+});

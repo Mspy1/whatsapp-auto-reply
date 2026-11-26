@@ -1201,9 +1201,17 @@
     return d.getTime();
   }
   function isoFresh(ms) { return ms > state.baselineAt && ms <= Date.now() + 5000; }
-  function minuteFresh(ms) { return ms > state.baselineAt && ms <= Date.now(); }
+  // Minute-level stamps carry no seconds, so a message sent after Enable can
+  // have the SAME minute-start as the activation instant. That is only valid
+  // when the caller proves the row is new (appended after the anchored tail).
+  function minuteFresh(ms, allowSameMinute) {
+    if (ms > state.baselineAt && ms <= Date.now()) return true;
+    var minuteStart = Math.floor(state.baselineAt / 60000) * 60000;
+    return !!(allowSameMinute && ms === minuteStart && minuteStart <= Date.now());
+  }
 
-  function parseRowTimestamp(row) {
+  function parseRowTimestamp(row, options) {
+    var allowSameMinute = !!(options && options.allowSameMinute);
     var iso = String(row.timeISO || '');
     if (iso) {
       if (!ISO_ZONED.test(iso)) return { ok: false };
@@ -1233,8 +1241,9 @@
     if (first !== null) candidates.push(first);
     if (second !== null && second !== first) candidates.push(second);
     if (!candidates.length) return { ok: false };
-    if (candidates.length === 1) return minuteFresh(candidates[0]) ? { ok: true, ms: candidates[0] } : { ok: false };
-    if (!candidates.every(minuteFresh)) return { ok: false }; // conflicting readings -> skip
+    function fresh(ms) { return minuteFresh(ms, allowSameMinute); }
+    if (candidates.length === 1) return fresh(candidates[0]) ? { ok: true, ms: candidates[0] } : { ok: false };
+    if (!candidates.every(fresh)) return { ok: false }; // conflicting readings -> skip
     return { ok: true, ms: Math.min(first, second) };
   }
 
@@ -2640,7 +2649,7 @@
   function isTestFresh(row) {
     return !!row && !!row.id && state.testRowId === row.id && state.testFreshIds.has(row.id);
   }
-  function eligibleFresh(row) {
+  function eligibleFresh(row, provablyNew) {
     if (!row || !row.id || !row.text || !row.text.trim()) return false;
     if (stampCategory(row)) return false; // system stamps are never a person's message
     if (!row.jid && state.identityMode !== 'name') return false; // unverified recipient
@@ -2649,13 +2658,13 @@
     // Only the active synthetic self-test row is waived: a same-minute Enable
     // always predates its minute-level stamp. Real rows still need a timestamp.
     if (isTestFresh(row)) return true;
-    return parseRowTimestamp(row).ok;
+    return parseRowTimestamp(row, { allowSameMinute: !!provablyNew }).ok;
   }
 
   // Why an incoming-looking new row did not qualify. Outgoing rows are normal
   // and produce no diagnostic; only skipped inbound evidence is reported along
   // with the exact values the script observed.
-  function freshSkipReason(row) {
+  function freshSkipReason(row, provablyNew) {
     if (!row || !row.id) return null;
     if (!row.text || !row.text.trim()) return { reason: 'fresh-row-no-text', row: row };
     var category = stampCategory(row);
@@ -2667,7 +2676,9 @@
     if (!direction.known) return { reason: 'fresh-row-direction-unknown', row: row };
     if (!direction.incoming) return null;
     if (isTestFresh(row)) return null; // active synthetic self-test row only
-    if (!parseRowTimestamp(row).ok) return { reason: 'fresh-row-not-fresh', row: row };
+    if (!parseRowTimestamp(row, { allowSameMinute: !!provablyNew }).ok) {
+      return { reason: 'fresh-row-not-fresh', row: row };
+    }
     return null;
   }
 
@@ -2754,9 +2765,9 @@
     return 'empty';
   }
 
-  function processCandidate(row) {
+  function processCandidate(row, provablyNew) {
     if (!row || !row.id || state.processed.has(row.id)) return null; // redraw dedupe
-    var skip = freshSkipReason(row);
+    var skip = freshSkipReason(row, provablyNew);
     if (skip) return skip; // no lasting suppression: re-evaluated next scan
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
     if (!direction.known || !direction.incoming) return null; // normal outgoing: silent skip
@@ -2840,13 +2851,16 @@
         if (matches) { overlap = size; break; }
       }
       if (overlap > 0) {
+        var overlapBaseline = state.baselineIds;
         state.baselineIds = ids.slice();
         state.anchor = tail(ids);
         for (var q = 0; q < overlap; q++) state.processed.add(ids[q]);
         var virtualNew = rows.slice(overlap);
         var virtualSkip = null;
         for (var v = 0; v < virtualNew.length; v++) {
-          virtualSkip = processCandidate(virtualNew[v]) || virtualSkip;
+          // These rows extend a still-visible anchored tail: provably new.
+          virtualSkip = processCandidate(virtualNew[v],
+            overlapBaseline.indexOf(virtualNew[v].id) === -1) || virtualSkip;
         }
         if (!state.lastBlocked && virtualSkip) state.lastBlocked = skipDiagnostic(virtualSkip);
         if (!state.pending && state.queue.length) pumpQueue();
@@ -2858,7 +2872,8 @@
       // as history and never caught up.
       var freshCandidates = [];
       for (var f = 0; f < rows.length; f++) {
-        if (eligibleFresh(rows[f]) && !state.gapSeen.has(rows[f].id)) freshCandidates.push(rows[f]);
+        // No anchor survived: same-minute stamps stay strictly rejected here.
+        if (eligibleFresh(rows[f], false) && !state.gapSeen.has(rows[f].id)) freshCandidates.push(rows[f]);
       }
       markAndRebaseline(ids);
       for (var c = 0; c < freshCandidates.length; c++) {
@@ -2869,12 +2884,16 @@
       render();
       return;
     }
+    var anchoredBaseline = state.baselineIds;
     var newRows = rows.slice(index + state.anchor.length);
     state.baselineIds = ids.slice();
     state.anchor = tail(ids);
     var newSkip = null;
     for (var i = 0; i < newRows.length; i++) {
-      newSkip = processCandidate(newRows[i]) || newSkip; // first diagnostic wins, no pause
+      // Only rows after the exact anchored tail and absent from the previous
+      // baseline may relax the minute-start check.
+      newSkip = processCandidate(newRows[i],
+        anchoredBaseline.indexOf(newRows[i].id) === -1) || newSkip; // first diagnostic wins
     }
     if (!state.lastBlocked && newSkip) state.lastBlocked = skipDiagnostic(newSkip);
     if (!state.pending && state.queue.length) pumpQueue(); // unblocked on a later scan (e.g. composer cleared)
