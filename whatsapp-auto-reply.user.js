@@ -123,6 +123,10 @@
   var DEFAULT_AVAILABILITY = 'Şu anda çalışıyorum; en kısa sürede yanıtlayacağım.';
   var ANCHOR_SIZE = 5;
   var MAX_PROCESSED = 1000;
+  // Rows skipped before their text/stamp was rendered stay re-verifiable for a
+  // bounded number of later anchored scans (a half-rendered React row keeps its
+  // id and anchor while its content arrives in a later commit).
+  var MAX_PENDING_VERIFICATION = 128;
   var MAX_QUEUE = 20;
   var TIMEOUT_MS = 20000;
   var LOG_LIMIT = 200;
@@ -130,9 +134,11 @@
   // tight loop. Beyond the cap the dequeued item is dropped, not restored.
   var MAX_TRANSPORT_RETRIES = 2;
   var TRANSPORT_RETRY_DELAY_MS = 250;
-  // Bounded FIFO of our own inserted reply texts in this page load. It must
-  // outlive finishPending() so a late async `input` cannot look like user
-  // typing and block the monitorSentDraft re-pump.
+  // A swallowed final click can commit its async `input` AFTER finishPending()
+  // cleared pending.ownDrafts (the draft monitor deadline is 1200 ms). Exempt
+  // only the texts of the generation that just ended, for a short grace window
+  // starting at finishPending(), never for the whole page load.
+  var OWN_TEXT_GRACE_MS = 1500;
   var MAX_RECENT_OWN_TEXTS = 32;
   // Activation context: at most 12 messages TOTAL across both directions.
   var MAX_SEED_MESSAGES = 12;
@@ -420,13 +426,14 @@
     baselineIds: [],
     anchor: [],
     processed: new Set(),
+    pendingVerification: new Set(), // skipped row ids re-checked on later anchored scans
     observedIds: new Set(),
     seedExcludeId: '',
     gapSeen: new Set(),
     queue: [],
     queueOverflow: false,
     transportFailures: 0, // consecutive synchronous /reply transport throws
-    recentOwnTexts: new Set(), // bounded FIFO, survives finishPending for late async input
+    recentOwnTexts: new Map(), // text -> grace expiry, seeded only by finishPending
     epoch: 0, // generation/send cancellation only (never reused by batch windows)
     pending: null,
     sendWaitDeadline: 0,
@@ -1386,6 +1393,42 @@
     var all = Array.from(state.processed);
     state.processed = new Set(all.slice(-Math.floor(MAX_PROCESSED / 2)));
   }
+  // Skipped rows are NOT added to processed: a later React commit may fill in
+  // their text/stamp under the same id. Keep a bounded FIFO of those ids and
+  // re-run processCandidate on them on every later anchored scan.
+  function rememberPendingVerification(id) {
+    if (!id) return;
+    var set = state.pendingVerification;
+    set.delete(id); // refresh insertion order
+    set.add(id);
+    while (set.size > MAX_PENDING_VERIFICATION) {
+      set.delete(set.values().next().value);
+    }
+  }
+  function forgetPendingVerification(id) {
+    if (id) state.pendingVerification.delete(id);
+  }
+  function hasStampEvidence(row) {
+    // A re-rechecked row is inside the current anchor, so it is no longer
+    // provably-new by position. Only a positive, parseable stamp may reuse the
+    // same-minute relaxation; a row with no stamp never gets that exemption.
+    return !!(row && parseRowTimestamp(row, { allowSameMinute: true }).ok);
+  }
+  function recheckPendingVerification(rows) {
+    if (!state.pendingVerification.size) return null;
+    var firstSkip = null;
+    var ids = Array.from(state.pendingVerification);
+    for (var i = 0; i < ids.length; i += 1) {
+      var row = null;
+      for (var j = 0; j < rows.length; j += 1) {
+        if (rows[j].id === ids[i]) { row = rows[j]; break; }
+      }
+      if (!row) continue; // unmounted rows stay in the bounded set until evicted
+      var skip = processCandidate(row, hasStampEvidence(row));
+      firstSkip = skip || firstSkip;
+    }
+    return firstSkip;
+  }
   function clearCapturedBinding() {
     state.capturedRoot = null;
     state.capturedHeader = null;
@@ -1811,6 +1854,7 @@
     state.baselineIds = rows.map(function (r) { return r.id; });
     state.anchor = tail(state.baselineIds);
     state.processed = new Set(state.baselineIds);
+    state.pendingVerification.clear();
     state.gapSeen.clear();
     rebaselineTime();
     // Enabling is the whole arming step: the verified contact immediately
@@ -1858,6 +1902,7 @@
     state.baselineIds = [];
     state.anchor = [];
     state.processed = new Set();
+    state.pendingVerification.clear();
     state.observedIds = new Set();
     state.gapSeen.clear();
     clearCapturedBinding();
@@ -2105,23 +2150,37 @@
     }
   }
 
-  // Own inserted texts are remembered for the whole page load (bounded FIFO)
-  // because finishPending() clears pending.ownDrafts before monitorSentDraft's
-  // re-pump, and a late Lexical `input` would otherwise look like user typing.
+  // Own texts are exempt from typing-cancellation only while their generation
+  // is active (pending.ownDrafts) or inside a SHORT grace after finishPending().
+  // Never keep a page-load-wide exemption: genuine user input identical to an
+  // old bot reply must cancel a later pending generation.
+  function pruneOwnTextGrace() {
+    var map = state.recentOwnTexts;
+    if (!map || !map.size) return;
+    var now = Date.now();
+    map.forEach(function (expiresAt, key) {
+      if (!expiresAt || expiresAt <= now) map.delete(key);
+    });
+  }
   function rememberOwnText(text) {
-    if (typeof text !== 'string' || !text) return;
-    var set = state.recentOwnTexts;
-    if (set.has(text)) return;
-    set.add(text);
-    if (set.size > MAX_RECENT_OWN_TEXTS) set.delete(set.values().next().value);
+    if (typeof text !== 'string') return;
+    var key = text.trim();
+    if (!key) return;
+    pruneOwnTextGrace();
+    var map = state.recentOwnTexts;
+    map.set(key, Date.now() + OWN_TEXT_GRACE_MS);
+    while (map.size > MAX_RECENT_OWN_TEXTS) map.delete(map.keys().next().value);
+  }
+  function rememberFinishedOwnTexts(pending) {
+    if (!pending) return;
+    var drafts = pending.ownDrafts || [];
+    if (!drafts.length && typeof pending.ownDraft === 'string') drafts = [pending.ownDraft];
+    for (var i = 0; i < drafts.length; i += 1) rememberOwnText(drafts[i]);
   }
   function isRecentOwnText(text) {
     if (!text || !state.recentOwnTexts) return false;
-    if (state.recentOwnTexts.has(text)) return true;
-    // A Lexical double insert commits the text twice as one string.
-    if (text.length % 2 !== 0) return false;
-    var half = text.slice(0, text.length / 2);
-    return half === text.slice(half.length) && state.recentOwnTexts.has(half);
+    pruneOwnTextGrace(); // bounded, time-pruned on every check
+    return state.recentOwnTexts.has(text);
   }
 
   function notifyComposerActivity(value) {
@@ -2136,13 +2195,9 @@
       return;
     }
     var ownTexts = state.pending && state.pending.ownDrafts;
-    if (ownTexts && text) {
-      for (var i = 0; i < ownTexts.length; i += 1) {
-        if (text === ownTexts[i] || text === String(ownTexts[i]) + String(ownTexts[i])) {
-          render();
-          return;
-        }
-      }
+    if (ownTexts && text && ownTexts.indexOf(text) !== -1) {
+      render(); // a late commit of an earlier part of THIS generation
+      return;
     }
     state.userTyping = (typeof value === 'string') ? value.trim().length > 0 : !!value;
     if (state.userTyping && (state.pending || state.batch)) cancelPending('user-typing');
@@ -2283,6 +2338,9 @@
   }
 
   function finishPending(reason) {
+    // Seed the short grace from the generation that is ending, BEFORE its
+    // ownDrafts becomes unreachable. Earlier generations get no exemption.
+    rememberFinishedOwnTexts(state.pending);
     removeTestRow('');
     stopTimer();
     state.pending = null;
@@ -2625,7 +2683,8 @@
       // events from earlier parts must never look like user typing.
       if (!pending.ownDrafts) pending.ownDrafts = [];
       if (pending.ownDrafts.indexOf(part) === -1) pending.ownDrafts.push(part);
-      rememberOwnText(part); // survives finishPending for the late async input
+      // No page-wide memory here: finishPending() seeds the short grace from
+      // pending.ownDrafts, while active parts are exempt above.
       pending.ownDraft = part; // active draft, for exact cancel/epoch cleanup
       pending.draftEditable = editable;
       if (api.dom.setElementText(editable, part) === false) {
@@ -3006,17 +3065,36 @@
   }
 
   function processCandidate(row, provablyNew) {
-    if (!row || !row.id || state.processed.has(row.id)) return null; // redraw dedupe
-    if (!row.text || !row.text.trim()) return null; // media/no-text rows are never suppressed
+    if (!row || !row.id) return null;
+    if (state.processed.has(row.id)) {
+      forgetPendingVerification(row.id); // fully eligible elsewhere: never re-answer
+      return null; // redraw dedupe
+    }
+    if (!row.text || !row.text.trim()) {
+      rememberPendingVerification(row.id); // text may arrive in a later commit
+      return null; // media/no-text rows are never suppressed
+    }
     var skip = freshSkipReason(row, provablyNew);
-    if (skip) return skip; // no lasting suppression: re-evaluated next scan
+    if (skip) {
+      rememberPendingVerification(row.id); // unverifiable for now, re-check later
+      return skip;
+    }
     var direction = rowDirection(row, state.selectedName || state.selectedDigits);
-    if (!direction.known || !direction.incoming) return null; // normal outgoing: silent skip
+    if (!direction.known || !direction.incoming) {
+      if (!direction.known) rememberPendingVerification(row.id);
+      else forgetPendingVerification(row.id);
+      return null; // normal outgoing: silent skip
+    }
     if (row.jid) {
-      if (state.selectedJid && row.jid !== state.selectedJid) return null;
+      if (state.selectedJid && row.jid !== state.selectedJid) {
+        forgetPendingVerification(row.id); // a different conversation, never ours
+        return null;
+      }
     } else if (state.identityMode !== 'name' || !state.selectedName) {
+      rememberPendingVerification(row.id); // recipient evidence may arrive later
       return null; // opaque IDs only for the explicitly selected named contact
     }
+    forgetPendingVerification(row.id);
     state.processed.add(row.id); // only once the row is fully eligible
     state.observedIds.add(row.id);
     trimProcessed();
@@ -3104,7 +3182,11 @@
           virtualSkip = processCandidate(virtualNew[v],
             overlapBaseline.indexOf(virtualNew[v].id) === -1) || virtualSkip;
         }
-        if (!state.lastBlocked && virtualSkip) state.lastBlocked = skipDiagnostic(virtualSkip);
+        // The overlap is still an anchored scan: re-check rows that were
+        // skipped in an earlier scan and have since gained text/stamp evidence.
+        var overlapRecheckSkip = recheckPendingVerification(rows);
+        var overlapSkip = virtualSkip || overlapRecheckSkip;
+        if (!state.lastBlocked && overlapSkip) state.lastBlocked = skipDiagnostic(overlapSkip);
         if (!state.pending && state.queue.length) pumpQueue();
         render();
         return;
@@ -3141,7 +3223,11 @@
       newSkip = processCandidate(newRows[i],
         anchoredBaseline.indexOf(newRows[i].id) === -1) || newSkip; // first diagnostic wins
     }
-    if (!state.lastBlocked && newSkip) state.lastBlocked = skipDiagnostic(newSkip);
+    // Rows skipped earlier keep their id and stay inside the anchor; without
+    // this re-check a half-rendered row would be excluded by newRows forever.
+    var anchoredRecheckSkip = recheckPendingVerification(rows);
+    var anchoredSkip = newSkip || anchoredRecheckSkip;
+    if (!state.lastBlocked && anchoredSkip) state.lastBlocked = skipDiagnostic(anchoredSkip);
     if (!state.pending && state.queue.length) pumpQueue(); // unblocked on a later scan (e.g. composer cleared)
     render();
   }
@@ -3201,24 +3287,29 @@
       }
       return;
     }
-    if (repeated) return; // trusted only, no key repeat for every other control
     // The restore badge lives outside the panel: its keys are never navigation.
     if (isRestoreBadgeTarget(target)) return;
-    // Escape is panel-owned even when focus sits in one of our form fields.
-    // Handle it BEFORE the field early-return: WhatsApp listens for Escape at
-    // the window too and would close the chat. F8/F9/E stay suppressed there.
+    // Escape is panel-owned even when focus sits in one of our form fields, and
+    // even on every auto-repeat of a held key. WhatsApp listens for Escape at
+    // the window: if only the first press were consumed, a held Escape would
+    // propagate to WhatsApp and silently close the chat. Consume each repeat
+    // but act only on the first press. This stays ABOVE the global repeat guard;
+    // F8/F9/E and every other key remain repeat-suppressed below it.
     if (event.key === 'Escape' && inPanel(target)) {
       event.preventDefault();
       if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
-      if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
-        closeLogPanel();
-        return; // keep focus on the Log disclosure, do not blur it
+      if (!repeated) {
+        if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
+          closeLogPanel();
+          return; // keep focus on the Log disclosure, do not blur it
+        }
+        if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
+        if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
+        if (target.blur) target.blur();
       }
-      if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
-      if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
-      if (target.blur) target.blur();
       return;
     }
+    if (repeated) return; // trusted only, no key repeat for every other control
     // Typing in a field never toggles or focuses the panel controls.
     if (isPanelFormTarget(target) || isEditableTarget(event) ||
         (target && /^(INPUT|TEXTAREA|SELECT)$/i.test(String(target.tag || target.tagName || '')))) return;

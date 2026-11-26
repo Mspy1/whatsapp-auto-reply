@@ -16,8 +16,8 @@
 - `waar.batchDelaySeconds`: integer 0–300, default 0. Window starts at the first buffered message and never resets on later messages.
 - `waar.splitCount`: integer 1–3, default 1.
 - `/reply` whitelist: `message`, `availability`, `messages`, `splitCount`, `provider`, `model`, `effort`, `conversationId`; exactly one of `message` or `messages` is required; all others optional.
-- `messages`: 1–20 strings, 1–1000 characters each, <=8000 characters total.
-- Split marker: literal `[[SPLIT]]`; returned `parts`: 1–3 strings, each <=500 characters, total <=1000.
+- `messages`: 1–20 strings, 1–4000 characters each, <=16000 characters total.
+- Split marker: literal `[[SPLIT]]`; returned `parts`: 1–3 strings, each <=2000 characters, total <=2000 (matches `LIMITS.maxReplyChars`).
 - History cap remains 12 messages / 1000 chars per turn / 8000 chars total.
 - No raw name, phone number, JID, or WhatsApp metadata in any companion payload.
 - Enable = automatic sending; Disable = nothing; no dry-run mode and no per-message confirmation.
@@ -136,7 +136,7 @@
   Expected: FAIL with `sendParts` / `parts` missing.
 
 - [ ] **Step 3: Implement companion response parsing**
-  - `splitReply` trims parts, rejects empty/extra parts, caps 3 parts and 1000 total chars, and returns `{reply: parts.join(" "), parts}`.
+  - `splitReply` trims parts, rejects empty/extra parts, caps 3 parts and 2000 total chars, and returns `{reply: parts.join(" "), parts}`.
   - `handle` reads `splitCount` from validated body, defaults to 1, and sends `{reply, parts}`.
 
 - [ ] **Step 4: Implement userscript sequential sender**

@@ -2108,7 +2108,7 @@ describe('personality provider (task 1)', () => {
     assert.equal(splitReply('A[[SPLIT]]B[[SPLIT]]C', 2).parts.length, 1);
     assert.deepEqual(splitReply('Solo', 1), { reply: 'Solo', parts: ['Solo'] });
     assert.equal(splitReply('a[[SPLIT]][[SPLIT]]b', 2).parts.length, 1);
-    assert.equal(charLength(splitReply('x'.repeat(2000), 2).parts[0]) <= 1000, true);
+    assert.equal(charLength(splitReply('x'.repeat(2000), 2).parts[0]), LIMITS.maxReplyChars);
   });
 
   test('personality: persona text reaches instructions only, never headers, body or logs', async () => {
@@ -2457,7 +2457,7 @@ describe('split reply delivery (task 3)', () => {
       const out = JSON.parse(r.body);
       assert.deepEqual(out, { reply: 'Bir İki Üç', parts: ['Bir', 'İki', 'Üç'] });
       assert.ok(out.parts.length >= 1 && out.parts.length <= 3);
-      assert.ok(out.parts.every((p) => charLength(p) <= 500));
+      assert.ok(out.parts.every((p) => charLength(p) <= LIMITS.maxReplyChars));
       assert.match(h.seen().instructions, /\[\[SPLIT\]\]/);
       assert.doesNotMatch(r.body, /\[\[SPLIT\]\]/);
       const turns = (await h.storage.get(historyFileName(SPLIT_CID))).turns;
@@ -3355,5 +3355,81 @@ describe('activation context seeding (task 10)', () => {
       assert.equal(await storage.get(historyFileName(TEST_CID2)), null, 'other opaque ids untouched');
       assert.equal(await storage.get('connection.json'), null, 'no sign-in was performed');
     } finally { await companion.stop(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Hunt 4 fix: splitReply must use the configured reply cap (maxReplyChars),
+// not the stale 1000/500 magic numbers. A 1001-2000 char generation is valid
+// even for splitCount=1; over-limit text still falls back safely.
+// ---------------------------------------------------------------------------
+describe('hunt4-fix: splitReply reply-cap contract', () => {
+  const HUNT4_SECRET = 'H'.repeat(43);
+  const cap = LIMITS.maxReplyChars;
+
+  test('hunt4-fix 1: a 1500-char single part is preserved for splitCount=1', () => {
+    const src = 'x'.repeat(1500);
+    assert.equal(charLength(src), cap - 500);
+    assert.deepEqual(splitReply(src, 1), { reply: src, parts: [src] });
+  });
+
+  test('hunt4-fix 2: a reply exactly at the cap is preserved', () => {
+    const src = 'z'.repeat(cap);
+    assert.deepEqual(splitReply(src, 1), { reply: src, parts: [src] });
+  });
+
+  test('hunt4-fix 3: multi-part reply within the cap is preserved', () => {
+    const a = 'a'.repeat(1001); // exceeds the old 500-char per-part cap
+    const b = 'b'.repeat(900);  // 1901 part chars in total, within the cap
+    const out = splitReply(`${a}[[SPLIT]]${b}`, 2);
+    assert.deepEqual(out, { reply: `${a} ${b}`, parts: [a, b] });
+    assert.equal(out.parts.length, 2);
+    assert.equal(charLength(out.parts[0]), 1001);
+    assert.equal(charLength(out.reply.replace(' ', '')), 1901);
+  });
+
+  test('hunt4-fix 4: over-limit text falls back to one truncated, marker-free part', () => {
+    const tooLong = 'q'.repeat(cap + 250);
+    for (const splitCount of [1, 2, 3]) {
+      const out = splitReply(`${tooLong}[[SPLIT]]tail`, splitCount);
+      assert.deepEqual(out.parts, [out.reply], `splitCount ${splitCount}`);
+      assert.equal(charLength(out.reply), cap, `splitCount ${splitCount}`);
+      assert.doesNotMatch(out.reply, /\[\[SPLIT\]\]/);
+    }
+    const solo = splitReply(tooLong, 1);
+    assert.equal(charLength(solo.reply), cap);
+    assert.deepEqual(solo.parts, [solo.reply]);
+  });
+
+  test('hunt4-fix 5 e2e: /reply preserves a 1500-char single reply and a two-part reply within the cap', async () => {
+    const single = 'x'.repeat(1500);
+    const first = 'a'.repeat(1001);
+    const second = 'b'.repeat(900);
+    const cases = [
+      { text: single, splitCount: 1, expected: { reply: single, parts: [single] } },
+      {
+        text: `${first}[[SPLIT]]${second}`, splitCount: 2,
+        expected: { reply: `${first} ${second}`, parts: [first, second] },
+      },
+    ];
+    for (const { text, splitCount, expected } of cases) {
+      const companion = createCompanion({
+        port: 0,
+        pairingSecret: HUNT4_SECRET,
+        storage: connectedStorage(),
+        provider: fakeProvider({ async streamResponse() { return text; } }),
+        log: () => {},
+      });
+      try {
+        await companion.start();
+        const r = await raw(companion.address().port, {
+          headers: authHeader(HUNT4_SECRET),
+          body: JSON.stringify({ message: 'naber', availability: 'müsait', splitCount }),
+        });
+        assert.equal(r.status, 200);
+        assert.deepEqual(JSON.parse(r.body), expected);
+        assert.doesNotMatch(r.body, /\[\[SPLIT\]\]/);
+      } finally { await companion.stop(); }
+    }
   });
 });

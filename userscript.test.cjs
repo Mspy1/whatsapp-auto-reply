@@ -5278,3 +5278,174 @@ test('hunt3-fix 5: late exact-text input after a swallowed final click still pum
   assert.equal(typed.api.state.userTyping, true, 'real typing is still user typing');
   assert.equal(typed.api.state.pending, null, 'real typing still cancels the pending generation');
 });
+
+// ---------------------------------------------------------------------------
+// hunt4: three userscript fixes (TDD red first)
+// ---------------------------------------------------------------------------
+
+test('hunt4 1: held Escape on a panel control is consumed on every repeat', () => {
+  const h = makeBrowserHarness({ gmValues: [['waar.pairingSecret', 'pair-secret-123']] });
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const logButton = panel.querySelectorAll('button').find((b) => b.textContent === 'Log');
+  const logPanel = panel.querySelectorAll('[class="waar-log"]')[0];
+  trustedClick(logButton);
+  assert.equal(logPanel.style.display, 'flex', 'the log panel opens');
+  const closeButton = [...logPanel.querySelectorAll('button')].find((b) => b.textContent === 'Close');
+  assert.ok(closeButton, 'the log has its own Close control');
+
+  const first = {
+    key: 'Escape', repeat: false, isTrusted: true, target: closeButton,
+    preventDefault() { this.prevented = true; },
+    stopImmediatePropagation() { this.stopped = true; }
+  };
+  h.api.deliverKey(first);
+  assert.equal(first.prevented, true, 'the first Escape is consumed');
+  assert.equal(first.stopped, true, 'the first Escape cannot reach WhatsApp');
+  assert.equal(logPanel.style.display, 'none', 'the first Escape closes the log');
+
+  trustedClick(logButton); // reopen for the held-key case
+  const held = {
+    key: 'Escape', repeat: true, isTrusted: true, target: closeButton,
+    preventDefault() { this.prevented = true; },
+    stopImmediatePropagation() { this.stopped = true; }
+  };
+  h.api.deliverKey(held);
+  assert.equal(held.prevented, true, 'a held (repeat) Escape is still consumed');
+  assert.equal(held.stopped, true, 'a held Escape never closes the WhatsApp chat');
+
+  // Other panel shortcuts keep their repeat suppression.
+  const pausedBefore = h.api.state.paused;
+  const heldF8 = { key: 'F8', repeat: true, isTrusted: true, preventDefault() { this.prevented = true; } };
+  h.api.deliverKey(heldF8);
+  assert.equal(heldF8.prevented, undefined, 'F8 remains repeat-suppressed');
+  assert.equal(h.api.state.paused, pausedBefore, 'a held F8 does not toggle the bot');
+});
+
+test('hunt4 2: a half-rendered row gains text in place and is answered exactly once', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const answeredId = `false_${h.jid}_ANSWERED`;
+  const halfId = `false_${h.jid}_HALF`;
+  h.fixture.rows.push(freshRow(h.jid, answeredId, 'ilk soru'));
+  h.fixture.rows.push(makeRow(h.jid, halfId, {
+    text: '', hasText: false, incoming: true, timeISO: isoAgo(60000)
+  }));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'only the fully rendered row is answered');
+  assert.equal(payloadOf(h, 0).message, 'ilk soru');
+  assert.equal(h.api.state.processed.has(halfId), false, 'the skipped row is not marked answered');
+  complete(h.requests[0], 'Bir cevap');
+  assert.equal(h.api.state.pending, null, 'the first generation finished');
+
+  // React commits the missing text/stamp WITHOUT changing the row id or anchor.
+  const half = h.fixture.rows.find((r) => r.id === halfId);
+  half.text = 'sonra geldi';
+  half.hasText = true;
+  assert.ok(h.api.state.anchor.indexOf(halfId) !== -1, 'the row is still inside the anchored tail');
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the recovered row is re-evaluated on the next anchored scan');
+  assert.equal(payloadOf(h, 1).message, 'sonra geldi', 'the recovered text is the one replied to');
+
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the recovered row is never answered twice');
+  assert.equal(h.api.state.processed.has(answeredId), true, 'the answered row stays deduped');
+});
+
+test('hunt4 3a: late exact own text inside the grace window still pumps the queue', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_GR1`, 'selam'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_GR2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'only the first generation is running');
+  assert.equal(h.api.state.queue.length, 1, 'the follow-up is queued');
+
+  const originalClick = h.api.dom.clickElement;
+  let clicks = 0;
+  h.api.dom.clickElement = (el) => {
+    clicks += 1;
+    if (clicks === 1) originalClick(el); // part 1 confirmed; final part swallowed
+  };
+  completeParts(h.requests[0], ['Tamam', 'İki']);
+  const gap = timers.ids().find((id) => timers.delayOf(id) >= GAP_MIN && timers.delayOf(id) <= GAP_MAX);
+  assert.ok(gap, 'the inter-part gap timer exists');
+  assert.equal(timers.fire(gap), true);
+  assert.equal(h.fixture.composerText, 'İki', 'the swallowed final click left our exact draft');
+  assert.equal(h.api.state.pending, null, 'finishPending ran');
+
+  // The swallowed click's async Lexical commit lands inside the short grace.
+  h.api.notifyComposerActivity('İki');
+  assert.equal(h.api.state.userTyping, false, 'the late own commit is not user typing');
+  assert.equal(h.api.state.lastCancelReason, '', 'the follow-up was not cancelled');
+
+  const RealDate = Date;
+  const nowMs = Date.now() + 2000;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i += 1) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.fixture.composerText, '', 'the stale own draft was cleared');
+  assert.equal(h.requests.length, 2, 'the queued follow-up still pumped');
+  assert.equal(payloadOf(h, 1).message, 'ikinci soru');
+});
+
+test('hunt4 3b: identical text typed after the grace window cancels the new pending', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_E1`, 'bir'));
+  h.api.scan();
+  complete(h.requests[0], 'Tamam');
+  assert.equal(h.api.state.pending, null, 'the bot reply finished');
+
+  const RealDate = Date;
+  const nowMs = Date.now() + 2000; // past the 1500 ms grace
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_E2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'a new generation started');
+  assert.notEqual(h.api.state.pending, null, 'the new generation is pending');
+
+  h.api.notifyComposerActivity('Tamam');
+  assert.equal(h.api.state.userTyping, true, 'the old bot text no longer grants a global exemption');
+  assert.match(h.api.state.lastCancelReason, /user-typing/, 'genuine typing cancels the generation');
+  assert.equal(h.api.state.pending, null, 'nothing is left stranded');
+});
+
+test('hunt4 3c: different user text always cancels, including during the grace window', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_D1`, 'selam'));
+  h.api.scan();
+  assert.notEqual(h.api.state.pending, null, 'a generation is running');
+  h.api.notifyComposerActivity('ben yazıyorum');
+  assert.equal(h.api.state.userTyping, true, 'different text is user typing');
+  assert.match(h.api.state.lastCancelReason, /user-typing/);
+  assert.equal(h.api.state.pending, null, 'the pending generation was cancelled');
+
+  const grace = makeHarness();
+  configure(grace);
+  grace.api.enable();
+  armFreshness(grace);
+  grace.fixture.rows.push(freshRow(grace.jid, `false_${grace.jid}_D2`, 'selam'));
+  grace.api.scan();
+  complete(grace.requests[0], 'Tamam');
+  grace.fixture.rows.push(freshRow(grace.jid, `false_${grace.jid}_D3`, 'ikinci soru'));
+  grace.api.scan();
+  assert.equal(grace.requests.length, 2, 'the follow-up generation started inside the grace window');
+  grace.api.notifyComposerActivity('başka bir şey');
+  assert.equal(grace.api.state.userTyping, true, 'different text still cancels inside the grace window');
+  assert.match(grace.api.state.lastCancelReason, /user-typing/);
+  assert.equal(grace.api.state.pending, null);
+});

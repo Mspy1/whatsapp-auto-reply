@@ -583,16 +583,20 @@ export function buildInstructions(availabilityNote, personality, splitCount) {
 export function splitReply(text, splitCount = 1) {
   const src = typeof text === 'string' ? text : '';
   const requested = splitPartLimit(splitCount, 1);
+  // One configured cap governs the single reply, each part and the total:
+  // parseResponsesStream already slices generated text to maxReplyChars, so
+  // valid 1001-2000 char generations must survive here too.
+  const maxChars = LIMITS.maxReplyChars;
   const capChars = (value, max) => Array.from(value).slice(0, max).join('');
-  const single = capChars(src.split(SPLIT_MARKER).join(' ').replace(/\s+/g, ' ').trim(), 1000);
+  const single = capChars(src.split(SPLIT_MARKER).join(' ').replace(/\s+/g, ' ').trim(), maxChars);
   const fallback = () => ({ reply: single, parts: [single] });
   if (requested === 1) return fallback();
   const parts = src.split(SPLIT_MARKER).map((part) => part.trim());
   // "At most N": 1..N parts are accepted as-is; only an over-count falls back.
   if (parts.length > requested) return fallback();
   if (parts.some((part) => !part)) return fallback();
-  if (parts.some((part) => Array.from(part).length > 500)) return fallback();
-  if (parts.reduce((sum, part) => sum + Array.from(part).length, 0) > 1000) return fallback();
+  if (parts.some((part) => Array.from(part).length > maxChars)) return fallback();
+  if (parts.reduce((sum, part) => sum + Array.from(part).length, 0) > maxChars) return fallback();
   return { reply: parts.join(' '), parts };
 }
 

@@ -1,5 +1,7 @@
 # Photo replies Implementation Plan
 
+> **STATUS: PLANNED, NOT IMPLEMENTED. Current behavior: photo/media rows are skipped with no reply; no image is ever sent.**
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Let the selected one-to-one contact's photos be understood and answered with a short TEXT reply by the AI, without ever sending an image back and without breaking text detection or safety gates.

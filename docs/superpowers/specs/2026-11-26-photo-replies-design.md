@@ -1,5 +1,7 @@
 # Photo replies — design
 
+> **STATUS: PLANNED, NOT IMPLEMENTED. Current behavior: photo/media rows are skipped with no reply; no image is ever sent.**
+
 ## Intent
 
 The bot should understand one-to-one WhatsApp photos sent by the selected contact and generate a short TEXT reply that mentions what is in the photo, using the existing persona, availability note, memory, batching, and split-reply rules. The bot never sends an image back. A photo must never break detection or suppress the next text message.
