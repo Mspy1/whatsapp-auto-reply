@@ -4672,3 +4672,20 @@ describe('hunt11-fix: confirmed disconnection becomes a reauth state', () => {
     } finally { await companion.stop(); }
   });
 });
+
+test('context persona: prior turns never change voice or address terms', () => {
+  const persona = 'Sen kullanıcının WhatsApp üslubuyla yazan kopyasısın. Günlük Türkçe yaz.';
+  const s = buildInstructions('müsaitim', persona, 1);
+  assert.match(s, /context only/i, 'existing context rule survives');
+  assert.match(s, /forms of address/i, 'mirroring of address terms is banned');
+  assert.match(s, /dayı/i, 'the concrete address-term example is present');
+  assert.match(s, /come only from the persona/i, 'persona is the sole voice source');
+  assert.match(s, /MUST be applied/i, 'persona precedence survives');
+});
+
+test('context persona: never claim to be an AI and keep acting like the user', () => {
+  const s = buildInstructions('müsaitim', 'Günlük Türkçe yaz.', 1);
+  assert.match(s, /never say or imply that you are an AI/i);
+  assert.match(s, /Continue acting like the user/i);
+  assert.match(s, /the user's own voice/i);
+});
