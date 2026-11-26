@@ -5023,9 +5023,11 @@ test('hunt3: Escape inside the log panel is consumed so WhatsApp cannot close th
   assert.ok(closeButton, 'log panel has its own Close control');
   const event = {
     key: 'Escape', repeat: false, isTrusted: true, target: closeButton,
-    preventDefault() { this.prevented = true; }
+    preventDefault() { this.prevented = true; },
+    stopImmediatePropagation() { this.stopped = true; }
   };
   h.api.deliverKey(event);
-  assert.equal(event.prevented, true, 'Escape is consumed, not forwarded to WhatsApp');
+  assert.equal(event.prevented, true, 'Escape default is consumed');
+  assert.equal(event.stopped, true, 'Escape cannot reach WhatsApp listeners');
   assert.equal(logPanel.style.display, 'none', 'log panel still closes');
 });

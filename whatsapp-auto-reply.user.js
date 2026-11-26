@@ -3167,9 +3167,11 @@
       event.preventDefault();
       enable();
     } else if (event.key === 'Escape' && inPanel(target)) {
-      // Our panel owns this Escape. Without preventDefault WhatsApp also sees
-      // it and closes the conversation, silently disarming the bot.
+      // Our panel owns this Escape. WhatsApp listens for it too and would
+      // close the conversation (silently disarming the bot), so consume it at
+      // window-capture before any WhatsApp handler can observe it.
       event.preventDefault();
+      if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
       if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
         closeLogPanel();
         return; // keep focus on the Log disclosure, do not blur it
@@ -3711,7 +3713,13 @@
       restorePanel, 'waar-restore', 'Restore the auto-reply panel');
     els.restoreBadge.style.display = 'none';
 
-    document.addEventListener('keydown', onKey, true);
+    // Capture at window, before WhatsApp's document/target listeners, so a
+    // panel-owned key can be fully consumed. The vm test harness has no window.
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('keydown', onKey, true);
+    } else {
+      document.addEventListener('keydown', onKey, true);
+    }
     document.addEventListener('input', function (event) {
       if (isEditableTarget(event)) notifyComposerActivity(event.target.textContent || '');
     }, true);
