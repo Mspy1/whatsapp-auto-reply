@@ -1576,8 +1576,8 @@ test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI 
   const panel = h.body.querySelectorAll('[role="group"]')[0];
   const buttons = panel.querySelectorAll('button');
   assert.deepEqual(buttons.map((b) => b.textContent), [
-    'Enable for this contact', 'Disable', 'Minimize', 'Test Mesajı Yolla', 'Save secret',
-    'Ayarlar', 'Save settings', 'Model & effort', 'Close'
+    'Enable for this contact', 'Disable', 'Minimize', 'Test Mesajı Yolla', 'Log', 'Clear log',
+    'Save secret', 'Ayarlar', 'Save settings', 'Model & effort', 'Close'
   ]);
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
@@ -4741,4 +4741,48 @@ test('bug hunt: human mappings exist for the fail-closed reason codes', () => {
   ]) {
     assert.match(source, new RegExp("'" + code + "':\\s*'[^']{20,}'"));
   }
+});
+
+test('internal log panel records safe diagnostics without secrets or message bodies (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const logButton = panel.querySelectorAll('button').find((b) => b.textContent === 'Log');
+  assert.ok(logButton, 'Log disclosure exists');
+  const logPanel = panel.querySelectorAll('[class="waar-log"]')[0];
+  assert.ok(logPanel, 'log panel exists');
+  trustedClick(logButton);
+  assert.equal(logPanel.style.display, 'flex', 'log opens on trusted click');
+  h.api.enable();
+  const logBody = logPanel.querySelectorAll('[class="waar-log-body"]')[0];
+  assert.ok(logBody, 'log body exists');
+  const text = logBody.textContent;
+  assert.match(text, /enabled/i, 'enable is logged');
+  assert.doesNotMatch(text, /pair-secret-123/, 'pairing secret never logged');
+  assert.doesNotMatch(text, /eski mesaj/, 'message body never logged');
+});
+
+test('internal log records generation lifecycle without message bodies or secrets (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.enable();
+  h.api.enqueueMessage('secret-bearing text', h.api.state.conversationId, true, true);
+  const logBody = h.body.querySelectorAll('[class="waar-log-body"]')[0];
+  assert.match(logBody.textContent, /generation-start/i, 'generation start is logged');
+  assert.equal(h.requests.length, 1, 'one generation request');
+  h.requests[0].onload({ status: 200, responseText: JSON.stringify({ reply: 'ok', parts: ['ok'] }) });
+  const text = logBody.textContent;
+  assert.match(text, /reply-ok/i, 'successful reply is logged');
+  assert.doesNotMatch(text, /secret-bearing text/, 'message body never logged');
+  assert.doesNotMatch(text, /pair-secret-123/, 'pairing secret never logged');
+});
+
+test('internal log does not render identity details from dynamic cancel reasons (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.enable();
+  h.api.cancelPending('selected-chat-row-mismatch: header="Ali Veli" selected-row="Başka Kişi" titles="Ali Veli"');
+  const body = h.body.querySelectorAll('[class="waar-log-body"]')[0];
+  assert.match(body.textContent, /cancelled/i, 'cancellation is logged');
+  assert.doesNotMatch(body.textContent, /Ali Veli|Başka Kişi/, 'identity details are never logged');
 });

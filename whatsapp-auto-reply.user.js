@@ -125,6 +125,7 @@
   var MAX_PROCESSED = 1000;
   var MAX_QUEUE = 20;
   var TIMEOUT_MS = 20000;
+  var LOG_LIMIT = 200;
   // Activation context: at most 12 messages TOTAL across both directions.
   var MAX_SEED_MESSAGES = 12;
   var MAX_SEED_TEXT_CHARS = 1000;
@@ -399,6 +400,8 @@
     modelsRequest: null,
     subPanelOpen: false,
     settingsOpen: false,
+    logOpen: false,
+    logEntries: [],
     minimized: false,
     baselineAt: 0,
     baselineIds: [],
@@ -1280,6 +1283,42 @@
   // State transitions
   // -------------------------------------------------------------------------
 
+  function logEvent(code, detail) {
+    var d = new Date();
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    var safeCode = String(code || 'event').replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 60);
+    var safeDetail = String(detail == null ? '' : detail)
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160);
+    var entry = '[' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '] ' +
+      safeCode + (safeDetail ? ': ' + safeDetail : '');
+    state.logEntries.push(entry);
+    while (state.logEntries.length > LOG_LIMIT) state.logEntries.shift();
+    renderLog();
+  }
+
+  function renderLog() {
+    if (!els.logBody) return;
+    els.logBody.textContent = state.logEntries.length
+      ? state.logEntries.join('\n')
+      : 'No events yet.';
+    els.logBody.style.whiteSpace = 'pre-line';
+  }
+
+  function clearLog() {
+    state.logEntries.length = 0;
+    renderLog();
+    logEvent('log-cleared');
+  }
+
+  function toggleLogPanel() {
+    state.logOpen = !state.logOpen;
+    els.logPanel.style.display = state.logOpen ? 'flex' : 'none';
+    if (state.logOpen && els.logClearButton && els.logClearButton.focus) els.logClearButton.focus();
+  }
+
   function render() {
     var view = {
       paused: state.paused,
@@ -1538,6 +1577,9 @@
       try { pending.request.abort(); } catch (e) { /* already finished */ }
     }
     state.lastCancelReason = reason || '';
+    // Dynamic reasons may carry header/sidebar titles. Log only the stable code
+    // before the first colon so contact identity never reaches the panel.
+    logEvent('cancelled', String(reason || '').split(':')[0].trim());
     render();
   }
 
@@ -1682,6 +1724,7 @@
       state.lastError = id.reason;
       state.lastCancelReason = ''; // a failed Enable must not show a stale cancellation
       state.lastBlocked = '';
+      logEvent('enable-failed');
       render();
       return false;
     }
@@ -1730,6 +1773,7 @@
     catchUpLastMessage(id);
     render(); // refresh the optional companion catalog (non-blocking)
     fetchModels();
+    logEvent('enabled');
     return true;
   }
 
@@ -1763,6 +1807,7 @@
     state.catchUpStatus = '';
     state.lastError = '';
     state.lastBlocked = '';
+    logEvent('disabled');
     render();
     return true;
   }
@@ -2169,6 +2214,7 @@
   function onCompanionError(token, reason) {
     if (token !== state.epoch || !state.pending || state.pending.token !== token) return;
     state.lastError = reason;
+    logEvent('generation-error', reason);
     finishPending(reason);
   }
 
@@ -2584,6 +2630,7 @@
       return;
     }
 
+    logEvent('reply-ok', Array.isArray(parsed && parsed.parts) ? String(parsed.parts.length) + ' part(s)' : '1 part');
     sendParts(token, parsed && parsed.parts, reply);
   }
 
@@ -2719,6 +2766,7 @@
       state.lastError = 'companion-timeout';
       finishPending('companion-timeout');
     }, TIMEOUT_MS);
+    logEvent('generation-start', testOnly === true ? 'self-test' : 'message');
     render();
   }
 
@@ -3070,6 +3118,8 @@
     secret: promptForSecret,
     models: toggleSubPanel,
     closeModels: closeSubPanel,
+    log: toggleLogPanel,
+    clearLog: clearLog,
     settings: toggleSettingsPanel,
     minimize: minimizePanel,
     testMessage: sendTestMessage
@@ -3421,6 +3471,12 @@
       '  border:1px solid rgba(255,255,255,.32) !important; color:#ffffff !important;',
       '  background:linear-gradient(135deg, #2f80ff, #5b6dff) !important;',
       '  box-shadow:0 12px 34px rgba(0,0,0,.5); }',
+      '.waar-log { display:none; flex-direction:column; gap:6px; max-height:220px; overflow:auto;',
+      '  padding:10px; border-radius:12px; background:rgba(3,7,12,.82);',
+      '  border:1px solid rgba(255,255,255,.14); font:10px/1.45 ui-monospace,monospace;',
+      '  color:#c7d6e6; white-space:pre-line; }',
+      '.waar-log-body { white-space:pre-line; overflow-wrap:anywhere; }',
+      '.waar-log .waar-pill { align-self:flex-end; padding:4px 10px; font-size:10px; }',
       '@media (prefers-reduced-motion: reduce) {',
       '  [data-waar-ui], [data-waar-ui] * { transition:none !important; animation:none !important; }',
       '}'
@@ -3491,6 +3547,21 @@
     els.testButton = addButton(testActions, 'Test Mesajı Yolla', 'testMessage', 'waar-pill',
       'Simulate one incoming "Merhaba nasılsınız?" message from the selected contact');
     panel.appendChild(testActions);
+
+    els.logButton = addButton(panel, 'Log', 'log', 'waar-pill waar-disclosure',
+      'Open the internal diagnostic log');
+    var logPanel = document.createElement('div');
+    logPanel.setAttribute('data-waar-ui', '');
+    setClass(logPanel, 'waar-log');
+    logPanel.style.display = 'none';
+    els.logClearButton = addTrustedButton(logPanel, 'Clear log', clearLog, 'waar-pill waar-subclose');
+    els.logBody = document.createElement('div');
+    els.logBody.setAttribute('data-waar-ui', '');
+    setClass(els.logBody, 'waar-log-body');
+    logPanel.appendChild(els.logBody);
+    els.logPanel = logPanel;
+    renderLog();
+    panel.appendChild(logPanel);
 
     els.secretField = addField(panel, 'Companion pairing secret', 'password', 'Save secret',
       function (value) {
