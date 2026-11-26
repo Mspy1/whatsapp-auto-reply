@@ -96,6 +96,7 @@
   var COMPANION_URL = 'http://127.0.0.1:8765/reply';
   var MODELS_URL = 'http://127.0.0.1:8765/models';
   var SEED_URL = 'http://127.0.0.1:8765/session/seed';
+  var RESET_URL = 'http://127.0.0.1:8765/session/reset';
   var SECRET_KEY = 'waar.pairingSecret';
   var AVAILABILITY_KEY = 'waar.availability';
   var MODEL_KEY = 'waar.model';
@@ -153,6 +154,10 @@
   var MAX_SEED_TEXT_CHARS = 1000;
   var MAX_SEED_TOTAL_CHARS = 8000;
   var SEED_STATUS = 'Context unavailable; using current memory';
+  // Fixed, content-free lines for the one-shot reset control.
+  var RESET_OK_STATUS = 'Session reset; memory cleared for this contact';
+  var RESET_SWITCHED_STATUS = 'Session reset completed for the previous contact';
+  var RESET_FAIL_STATUS = 'Session reset failed; memory unchanged';
   // Self-test affordance: one synthetic inbound row, no second person needed.
   var TEST_MESSAGE = 'Merhaba nasılsınız?';
   var TEST_TIMEOUT_MS = 25000;
@@ -419,6 +424,11 @@
     seedToken: 0,
     seedRequest: null,
     seedTimer: null,
+    // One-shot reset: at most one POST in flight; a stale response is ignored.
+    // It never cancels generation, only clears this contact's local dedupe state.
+    resetToken: 0,
+    resetRequest: null,
+    resetTimer: null,
     batchCounter: 0, // separate from generation `epoch`: a window never strands a reply
     batch: null, // {token, conversationId, texts, timer}: one fixed window
     modelMeta: {},
@@ -552,21 +562,39 @@
     }
     return candidates.length === 1 ? candidates[0] : null;
   }
+  // Emoji-only bodies are real messages. WhatsApp renders them either as
+  // direct text inside span.selectable-text (no nested span) or as inline
+  // <img alt="emoji"> glyphs in that same selectable container. Read only from
+  // a selectable text container: a bare row image or caption is never promoted
+  // into message text, and no row-level textContent fallback is used.
+  function selectableText(selectable) {
+    if (!selectable) return '';
+    var inner = selectable.querySelector('span');
+    var nested = inner ? String(inner.textContent || '') : '';
+    if (nested.trim()) return nested;
+    var own = String(selectable.textContent || '');
+    if (own.trim()) return own;
+    var images = selectable.querySelectorAll('img[alt]');
+    var glyphs = [];
+    for (var i = 0; i < images.length; i++) {
+      var alt = String(images[i].getAttribute('alt') || '');
+      if (alt.trim()) glyphs.push(alt);
+    }
+    return glyphs.join('');
+  }
   function plainTextBody(el) {
+    // Only a stamped .copyable-text[data-pre-plain-text] container (or the
+    // existing direct selectable.copyable fallback) may supply message text.
     var containers = el.querySelectorAll('.copyable-text[data-pre-plain-text]');
     for (var i = 0; i < containers.length; i++) {
-      var selectable = containers[i].querySelector('span.selectable-text');
-      var inner = selectable && selectable.querySelector('span');
-      if (inner) {
-        return {
-          text: inner.textContent || '',
-          pre: containers[i].getAttribute('data-pre-plain-text') || ''
-        };
+      var text = selectableText(containers[i].querySelector('span.selectable-text'));
+      if (text.trim()) {
+        return { text: text, pre: containers[i].getAttribute('data-pre-plain-text') || '' };
       }
     }
     var direct = el.querySelector('.selectable-text.copyable-text');
     if (direct) {
-      return { text: direct.textContent || '', pre: el.getAttribute('data-pre-plain-text') || '' };
+      return { text: selectableText(direct), pre: el.getAttribute('data-pre-plain-text') || '' };
     }
     return { text: '', pre: '' }; // no textContent fallback
   }
@@ -1396,6 +1424,7 @@
       testStatus: state.testStatus || '',
       catchUpStatus: state.catchUpStatus || '',
       contextStatus: state.contextStatus || '',
+      resetEnabled: canResetSession(),
       pending: !!state.pending
     };
     var json = JSON.stringify(view);
@@ -1931,6 +1960,96 @@
     }
     post();
     render();
+  }
+
+  // One-shot session reset. Only a paired, verified selection may post, and
+  // the only payload field is the opaque conversation id already used by
+  // /reply: no name, JID, phone, secret or message text crosses loopback.
+  function canResetSession() {
+    return !!state.selectedKey && validConversationId(state.conversationId) && !!readSecret();
+  }
+  function resetSession() {
+    // The trusted-button guard rejects synthetic clicks; repeat the gate here
+    // so no programmatic caller can bypass pairing/selection either.
+    if (!canResetSession()) { render(); return false; }
+    var cid = state.conversationId;
+    var secret = readSecret();
+    // Supersede any older reset. Generation/pending state is never touched:
+    // an unrelated in-flight reply is not cancelled by a reset.
+    if (state.resetRequest && typeof state.resetRequest.abort === 'function') {
+      try { state.resetRequest.abort(); } catch (e) { /* already finished */ }
+    }
+    if (state.resetTimer) {
+      try { clearTimeout(state.resetTimer); } catch (e) { /* noop */ }
+      state.resetTimer = null;
+    }
+    var token = ++state.resetToken;
+    var settled = false;
+    var request = null;
+    state.resetRequest = null;
+    function finish(ok) {
+      if (settled || token !== state.resetToken) return;
+      settled = true;
+      state.resetRequest = null;
+      if (state.resetTimer) {
+        try { clearTimeout(state.resetTimer); } catch (e) { /* noop */ }
+        state.resetTimer = null;
+      }
+      if (ok) {
+        // The companion cleared THIS opaque conversation's history regardless
+        // of which chat is selected now. Drop its seed marker in BOTH success
+        // branches, or switching back would skip seeding and never rebuild
+        // context. Local dedupe changes stay strictly same-chat only.
+        state.seededConversations.delete(cid);
+      }
+      if (ok && cid === state.conversationId) {
+        // Clear ONLY this contact's local dedupe/anchor state so context
+        // rebuilds from the persona + new messages.
+        state.anchor = [];
+        state.processed = new Set();
+        state.gapSeen.clear();
+        // Immediately re-anchor to the rows rendered RIGHT NOW. A reply may
+        // still be in flight; without this its already-handled row would look
+        // fresh on the next no-anchor scan and be answered twice. baselineAt
+        // is deliberately preserved: genuinely new rows stay eligible.
+        var rendered = api.dom.getRenderedRows();
+        markAndRebaseline(rendered.map(function (r) { return r.id; }));
+        state.contextStatus = RESET_OK_STATUS;
+      } else if (ok) {
+        // The contact changed while the POST was in flight: the companion did
+        // reset the OLD id, but the NEW chat's dedupe state must stay intact.
+        state.contextStatus = RESET_SWITCHED_STATUS;
+      } else if (cid === state.conversationId) {
+        state.contextStatus = RESET_FAIL_STATUS;
+      }
+      render();
+    }
+    try {
+      request = GM_xmlhttpRequest({
+        method: 'POST',
+        url: RESET_URL,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + secret },
+        data: JSON.stringify({ conversationId: cid }),
+        anonymous: true,
+        redirect: 'error',
+        timeout: TIMEOUT_MS,
+        onload: function (response) {
+          var status = response && response.status;
+          finish(typeof status === 'number' && status >= 200 && status < 300);
+        },
+        onerror: function () { finish(false); },
+        ontimeout: function () { finish(false); },
+        onabort: function () {},
+      });
+    } catch (e) { finish(false); return false; }
+    if (settled || token !== state.resetToken) return true; // synchronous response
+    state.resetRequest = request;
+    state.resetTimer = setTimeout(function () {
+      if (settled || token !== state.resetToken) return;
+      try { if (request && request.abort) request.abort(); } catch (e) { /* noop */ }
+      finish(false);
+    }, TIMEOUT_MS);
+    return true;
   }
 
   function enable() {
@@ -3708,7 +3827,8 @@
     clearLog: clearLog,
     settings: toggleSettingsPanel,
     minimize: minimizePanel,
-    testMessage: sendTestMessage
+    testMessage: sendTestMessage,
+    sessionReset: resetSession
   };
   function onButtonClick(event, action) {
     if (!isTrusted(event)) return; // reject synthetic clicks
@@ -3815,6 +3935,8 @@
     setClass(els.modeChip, 'waar-chip ' + (view.paused ? 'waar-chip-off' : 'waar-chip-live'));
     var contact = view.recipient ? (view.name || '+' + view.recipient) : 'none';
     els.modeChip.textContent = (view.paused ? 'AI: OFF' : 'AI: ON') + ' · To: ' + contact;
+    // The reset control is only available when paired AND a contact is bound.
+    if (els.resetButton) els.resetButton.disabled = !view.resetEnabled;
   }
 
   function replaceOptions(select, options) {
@@ -4134,6 +4256,14 @@
     els.testButton = addButton(testActions, 'Test Mesajı Yolla', 'testMessage', 'waar-pill',
       'Simulate one incoming "Merhaba nasılsınız?" message from the selected contact');
     panel.appendChild(testActions);
+
+    var resetActions = document.createElement('div');
+    resetActions.setAttribute('data-waar-ui', '');
+    setClass(resetActions, 'waar-actions');
+    els.resetButton = addButton(resetActions, 'Session reset', 'sessionReset', 'waar-pill',
+      'Clear this contact\'s session memory once; memory then rebuilds normally');
+    els.resetButton.disabled = !canResetSession();
+    panel.appendChild(resetActions);
 
     els.logButton = addButton(panel, 'Log', 'log', 'waar-pill waar-disclosure',
       'Open the internal diagnostic log');
