@@ -3542,8 +3542,9 @@ describe('hunt7-fix: companion race and signal fixes', () => {
     conn.expiresAt = Date.now() - 1000; // force a rotation on the /reply path
     await base.set('connection.json', conn);
 
-    // Observe the exact moment sign-in commits its fresh grant: the generation
-    // must already be bumped so the gated refresh fails its writability gate.
+    // Observe the moment sign-in commits its fresh grant: the generation is
+    // bumped before that commit, so the released refresh fails its writability
+    // gate and cannot overwrite the new grant.
     let markWritten;
     const written = new Promise((r) => { markWritten = r; });
     const storage = {
@@ -3567,6 +3568,13 @@ describe('hunt7-fix: companion race and signal fixes', () => {
       async exchangeCode() {
         return { accessToken: 'at-fresh', refreshToken: 'rt-fresh-signin', idToken: 'it-fresh', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
       },
+      async listModels() {
+        // hunt8 #5: sign-in bumps the generation then waits for this refresh to
+        // settle. Defer the gate release to a macrotask so the generation bump
+        // lands first and the resumed refresh fails its writability gate.
+        setImmediate(() => release());
+        return [{ slug: 'test-model', displayName: 'Test Model' }];
+      },
     });
     const companion = createCompanion({
       port: 0, redirectPort: 0, pairingSecret: H7_SECRET, storage,
@@ -3576,19 +3584,18 @@ describe('hunt7-fix: companion race and signal fixes', () => {
       await companion.start();
       const post = raw(companion.address().port, {
         headers: authHeader(H7_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
-      });
+      }).catch(() => null);
       await started; // rotation is in flight with the old grant
       const signin = companion.signIn();
-      await written; // sign-in has committed the new grant
-      release();
+      await written; // sign-in has committed the new grant (after the refresh settled)
       const [res, session] = await Promise.all([post, signin]);
       assert.equal(session.connected, true);
-      assert.equal(res.status, 503, 'the stale refresh must not hand out a token after sign-in');
+      assert.equal(res?.status, 503, 'the stale refresh must not hand out a token after sign-in');
       const stored = await storage.get('connection.json');
       assert.equal(stored.refreshToken, 'rt-fresh-signin', 'the freshly signed-in grant survives');
       assert.equal(stored.accessToken, 'at-fresh');
       assert.notEqual(stored.refreshToken, 'rt-stale-rotated', 'the stale refresh cannot clobber the new grant');
-    } finally { await companion.stop(); }
+    } finally { release(); await companion.stop(); }
   });
 
   test('hunt7-fix 2: signOut revokes the rotated grant obtained mid-refresh', async () => {
@@ -3677,5 +3684,217 @@ describe('hunt7-fix: companion race and signal fixes', () => {
       assert.equal(second.status, 200, 'the slot is released promptly after disconnect');
       assert.equal(streams, 1, 'only the second, live request reaches inference');
     } finally { await companion.stop(); }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hunt8-fix: sign-in/sign-out races, JWKS rotation, revoked-result accounting
+// ---------------------------------------------------------------------------
+describe('hunt8-fix: companion sign-in/sign-out and JWKS rotation', () => {
+  const H8_SECRET = 'h8'.padEnd(43, '8');
+
+  test('hunt8-fix 1: a provider with no credentials does not spoil remoteRevoked', async () => {
+    const second = 'other';
+    const providers = {
+      ...DEFAULT_PROVIDERS,
+      [second]: Object.freeze({ ...DEFAULT_PROVIDERS.chatgpt, id: second, label: 'Other' }),
+    };
+    const storage = connectedStorage(); // only chatgpt has a stored grant
+    const revoked = [];
+    const clientFor = () => fakeProvider({
+      async revoke({ refreshToken }) { revoked.push(refreshToken); return true; },
+    });
+    const companion = createCompanion({
+      port: 0,
+      pairingSecret: H8_SECRET,
+      storage,
+      providers,
+      providerClients: { chatgpt: clientFor(), [second]: clientFor() },
+      log: () => {},
+    });
+    assert.deepEqual(await companion.signOut(), { remoteRevoked: true, hadRemoteSession: true });
+    assert.deepEqual(revoked, ['rt'], 'only the connected provider has a grant to revoke');
+    assert.equal(await storage.get(`connection_${second}.json`), null);
+  });
+
+  test('hunt8-fix 2: signIn fails fast while a signOut is in flight', async () => {
+    const storage = connectedStorage();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markRevoke;
+    const revokeStarted = new Promise((r) => { markRevoke = r; });
+    const provider = fakeProvider({
+      async revoke() { markRevoke(); await gate; return true; },
+    });
+    const companion = createCompanion({
+      port: 0,
+      redirectPort: 0,
+      pairingSecret: H8_SECRET,
+      storage,
+      provider,
+      browserOpener: callbackOpener(),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const signout = companion.signOut();
+      await revokeStarted; // signingOut is true and signOut has not finished
+      await assert.rejects(() => companion.signIn(), /not_connected/, 'sign-in must fail fast while signing out');
+      release();
+      assert.deepEqual(await signout, { remoteRevoked: true, hadRemoteSession: true });
+      assert.equal(await storage.get('connection.json'), null, 'no connection file survives');
+    } finally {
+      release();
+      await companion.stop();
+    }
+  });
+
+  test('hunt8-fix 2b: signOut waits for an in-flight sign-in before deleting', async () => {
+    const storage = memoryStorage();
+    let markOpener;
+    const openerStarted = new Promise((r) => { markOpener = r; });
+    let releaseCallback;
+    const callbackGate = new Promise((r) => { releaseCallback = r; });
+    const browserOpener = async (url) => {
+      const authUrl = new URL(url);
+      markOpener();
+      await callbackGate; // hold the callback so the sign-in stays in flight
+      const callback = new URL(authUrl.searchParams.get('redirect_uri'));
+      callback.searchParams.set('code', 'code-1');
+      callback.searchParams.set('state', authUrl.searchParams.get('state'));
+      callback.searchParams.set('client_id', 'oaiapp_client_1');
+      await new Promise((resolve, reject) => {
+        http.get(callback.toString(), (res) => { res.resume(); res.on('end', resolve); }).on('error', reject);
+      });
+    };
+    const companion = createCompanion({
+      port: 0,
+      redirectPort: 0,
+      pairingSecret: H8_SECRET,
+      storage,
+      provider: fakeProvider(),
+      browserOpener,
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const signin = companion.signIn();
+      await openerStarted;
+      const signout = companion.signOut();
+      releaseCallback();
+      const inOutcome = await signin.then(() => 'connected', (err) => err.code ?? String(err));
+      assert.equal(inOutcome, 'not_connected', 'the in-flight sign-in is rejected, not committed');
+      assert.deepEqual(await signout, { remoteRevoked: false, hadRemoteSession: false });
+      assert.equal(await storage.get('connection.json'), null, 'no connection file survives sign-out');
+    } finally {
+      releaseCallback();
+      await companion.stop();
+    }
+  });
+
+  test('hunt8-fix 3: a rotated signing key is picked up after one JWKS refetch', async () => {
+    const oldKey = await makeRsaKeyPair('kid-old');
+    const newKey = await makeRsaKeyPair('kid-new');
+    const token = await signJwt(baseClaims(), newKey.privateKey, 'kid-new');
+    let jwksFetches = 0;
+    const client = createProviderClient({
+      discovery: {
+        issuer: ISSUER,
+        authorization_endpoint: `${ISSUER}/authorize`,
+        token_endpoint: `${ISSUER}/token`,
+        jwks_uri: `${ISSUER}/jwks`,
+      },
+      fetchImpl: async (url) => {
+        assert.equal(url, `${ISSUER}/jwks`);
+        jwksFetches += 1;
+        return Response.json({ keys: [jwksFetches === 1 ? oldKey.jwk : newKey.jwk] });
+      },
+    });
+    const identity = await client.verifyIdentity(token, 'oaiapp_client_1', 'nonce-abc');
+    assert.equal(identity.subject, 'user-sub-1');
+    assert.equal(jwksFetches, 2, 'the cached JWKS is refreshed exactly once on the unknown kid');
+  });
+
+  test('hunt8-fix 3b: an unknown kid with no rotated key fails cleanly without looping', async () => {
+    const oldKey = await makeRsaKeyPair('kid-old');
+    const token = await signJwt(baseClaims(), oldKey.privateKey, 'kid-unknown');
+    let jwksFetches = 0;
+    const client = createProviderClient({
+      discovery: {
+        issuer: ISSUER,
+        authorization_endpoint: `${ISSUER}/authorize`,
+        token_endpoint: `${ISSUER}/token`,
+        jwks_uri: `${ISSUER}/jwks`,
+      },
+      fetchImpl: async () => {
+        jwksFetches += 1;
+        return Response.json({ keys: [oldKey.jwk] });
+      },
+    });
+    await assert.rejects(
+      () => client.verifyIdentity(token, 'oaiapp_client_1', 'nonce-abc'),
+      /invalid_id_token/,
+    );
+    assert.equal(jwksFetches, 2, 'one initial fetch plus one bounded refresh, never a loop');
+  });
+
+  test('hunt8-fix 5: signIn settles an in-flight refresh before committing a fresh grant', async () => {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000; // force a rotation on the /reply path
+    await storage.set('connection.json', conn);
+
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    let markModels;
+    const modelsCalled = new Promise((r) => { markModels = r; });
+    const provider = fakeProvider({
+      async refreshToken() {
+        markStarted();
+        await gate; // hold the rotation in flight while sign-in runs
+        return { accessToken: 'at-stale', refreshToken: 'rt-stale-rotated', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+      async exchangeCode() {
+        return { accessToken: 'at-fresh', refreshToken: 'rt-fresh-signin', idToken: 'it-fresh', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') };
+      },
+      async listModels() { markModels(); return [{ slug: 'test-model', displayName: 'Test Model' }]; },
+    });
+    const companion = createCompanion({
+      port: 0,
+      redirectPort: 0,
+      pairingSecret: H8_SECRET,
+      storage,
+      provider,
+      browserOpener: callbackOpener(),
+      log: () => {},
+    });
+    try {
+      await companion.start();
+      const post = raw(companion.address().port, {
+        headers: authHeader(H8_SECRET),
+        body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      }).catch(() => null); // cleanup may close the socket on a failed assertion
+      await started; // the rotating refresh is in flight
+      let settled = false;
+      const signin = companion.signIn().then(
+        (v) => { settled = true; return v; },
+        (e) => { settled = true; throw e; },
+      );
+      await modelsCalled; // sign-in has finished the provider flow, at the commit point
+      await wait(10);
+      assert.equal(settled, false, 'sign-in must wait for the in-flight refresh before committing');
+      release();
+      const [res, session] = await Promise.all([post, signin]);
+      assert.equal(res?.status, 503, 'the stale refresh must not hand out a token');
+      assert.equal(session.connected, true);
+      const stored = await storage.get('connection.json');
+      assert.equal(stored.refreshToken, 'rt-fresh-signin', 'the fresh grant survives');
+      assert.notEqual(stored.refreshToken, 'rt-stale-rotated', 'no later stale overwrite');
+    } finally {
+      release();
+      await companion.stop();
+    }
   });
 });

@@ -1657,15 +1657,27 @@
     if (pending && pending.draftEditable && typeof pending.ownDraft === 'string') {
       clearOwnDraftSmart(pending.draftEditable, pending.ownDraft);
     }
+    // A cancel can land after our draft was inserted but before React's late
+    // `input` commit. finishPending() seeds this grace; cancel must too, or
+    // that late commit is mistaken for user typing and leaves the draft stuck.
+    rememberFinishedOwnTexts(pending);
     stopTimer(); // clear every timer while the pending object is still reachable
     state.pending = null;
-    state.queue.length = 0;
-    state.queueOverflow = false;
+    // Under keepBatch the open window's texts are still owed one reply; the
+    // queue may already hold a batch that was flushed while another generation
+    // was in flight. Clearing it here silently dropped those already-flushed
+    // texts on every settings save. Genuine cancellation paths still clear it.
+    if (keepBatch !== true) {
+      state.queue.length = 0;
+      state.queueOverflow = false;
+    }
     if (pending && pending.request && typeof pending.request.abort === 'function') {
       try { pending.request.abort(); } catch (e) { /* already finished */ }
     }
-    state.lastCancelReason = reason || '';
+    // A no-op cancel (for example a settings save with nothing in flight) must
+    // not publish a stale "Cancelled:" line. Only real work earns a reason.
     if (hadWork) {
+      state.lastCancelReason = reason || '';
       // Dynamic reasons may carry header/sidebar titles. Log only the stable
       // code before the first colon so identity never reaches the panel.
       logEvent('cancelled', String(reason || '').split(':')[0].trim());
@@ -1814,6 +1826,13 @@
     state.transportFailures = 0; // a fresh arming starts with an empty retry budget
     cancelPending('re-enabled');
     state.catchUpStatus = ''; // a fresh Enable never shows a stale catch-up line
+    // A fresh Enable must rebind. detectTransition() pauses on a real switch but
+    // deliberately keeps the captured row key, so a stale key from the previous
+    // chat would make sidebarTitleProblem()'s boundAtEnable gate reject the
+    // newly selected same-name row and require a second Enable. Clear before
+    // resolveIdentity() so the new row binds on the first press; the fail-closed
+    // gate still applies to automatic scans, and captureElements() rebinds below.
+    clearCapturedBinding();
     var id = resolveIdentity();
     if (!id.ok) {
       state.selectedJid = '';
@@ -1826,7 +1845,6 @@
       state.identityMode = '';
       state.identitySuspended = false;
       state.hardSwitch = false;
-      clearCapturedBinding(); // a new Enable must rebind; stale keys block same-name contacts
       state.observedIds = new Set();
       state.paused = true;
       state.lastError = id.reason;
@@ -1892,6 +1910,9 @@
     state.transportFailures = 0; // disarming discards the stale retry count
     cancelSeed();
     cancelPending('disabled');
+    // Disable is an explicit terminal state change, not just a cancellation
+    // report: publish its status even when there was no in-flight reply.
+    state.lastCancelReason = 'disabled';
     state.paused = true;
     // Remember the chat the catch-up dedupe set belongs to before blanking it.
     // The next Enable uses this to clear the set only for a DIFFERENT contact.
@@ -1969,11 +1990,14 @@
       return false;
     }
     gmSet(SPLIT_COUNT_KEY, parts);
-    // A parts change stops generation, but a settings save may have just
-    // re-armed an open batch in setBatchDelay(). Keep that window: discarding
-    // it here would lose every buffered text in the user-facing Save path.
-    cancelPending('split-count-changed', true);
+    // Only a real Parts change stops in-flight work. saveSettings() routes
+    // through this setter even when Parts was left untouched, and cancelling
+    // there aborted a live reply and dropped its already-flushed queue item.
+    // A parts change still cancels, but with keepBatch so a re-armed window
+    // (and any text already flushed from it) survives the Save path.
+    var partsChanged = parts !== state.splitCount;
     state.splitCount = parts;
+    if (partsChanged) cancelPending('split-count-changed', true);
     state.lastError = '';
     syncSettingsFields();
     render();
@@ -2012,6 +2036,9 @@
     var saved = String(text == null ? '' : text).trim();
     gmSet(SECRET_KEY, saved);
     cancelPending('pairing-secret-changed');
+    // Pairing changes are an explicit user action with a fixed status line,
+    // independent of whether a reply happened to be in flight.
+    state.lastCancelReason = 'pairing-secret-changed';
     if (state.subPanelOpen && saved) {
       // A newly paired user must not have to close and reopen the disclosure.
       state.modelsUnavailable = false;
@@ -2883,7 +2910,10 @@
       // failure finish() clears this gate instead of retrying forever.
       if (state.seedPending) return;
       if (state.pending || state.paused || !state.queue.length) return;
-      if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
+      // scan() maps this same code through reasonText(); do the same here so a
+      // blocked pump never publishes a raw internal code into the status line.
+      var blocked = inferenceBlockReason();
+      if (blocked) { state.lastBlocked = reasonText(blocked); render(); return; }
       var item = state.queue.shift();
       if (item && !Array.isArray(item) && Array.isArray(item.texts)) {
         startGeneration(item.texts, item.conversationId, item.testOnly === true);
@@ -3001,9 +3031,13 @@
         // The item was already dequeued by pumpQueue: put it back, but re-pump
         // only on a delayed timer. Keep the self-test marker on re-queue so a
         // retried synthetic message can never be persisted as a real turn.
+        // A batch arrives as a raw texts array; re-queueing it unwrapped would
+        // bypass pumpQueue's batch branch and lose its conversationId.
         state.queue.unshift(testOnly === true
           ? { text: message, conversationId: conversationId, testOnly: true }
-          : message);
+          : Array.isArray(message)
+            ? { texts: message, conversationId: conversationId }
+            : message);
         setTimeout(function () { pumpQueue(); }, TRANSPORT_RETRY_DELAY_MS);
       }
       // Past the cap the dequeued item is intentionally dropped; there is no

@@ -5983,3 +5983,240 @@ test('hunt7 6: Save settings preserves an open batch and flushes once under both
   assert.equal(payloadOf(h).splitCount, 3, 'the newly saved parts count is on the wire');
   assert.equal(h.api.state.batch, null, 'the flushed window is cleared');
 });
+
+// ---------------------------------------------------------------------------
+// hunt8 — read-only hunt fixes (same-name binding, settings, grace, status,
+// transport retry)
+// ---------------------------------------------------------------------------
+
+test('hunt8 1: one Enable rebinds a same-name chat switched while armed', () => {
+  const h = makeBrowserHarness({
+    header: 'Ali Veli',
+    crypto: uuidCrypto([TEST_UUID, OTHER_UUID]),
+  });
+  const other = new El('div', { role: 'row', 'data-testid': 'conv-B', 'aria-selected': 'false' });
+  other.appendChild(new El('span', { title: 'Ali Veli' }));
+  h.chatList.appendChild(other);
+  configure(h);
+  assert.equal(h.api.enable(), true, 'the first Enable binds chat A');
+  assert.equal(h.api.state.chatBinding, 'chat-row-A');
+  const idA = h.api.state.conversationId;
+
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_A1`, 'birinci kişi', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  const pendingA = h.requests[0];
+
+  // Switch to the other same-name contact while the bot is armed.
+  h.chatRow.setAttribute('aria-selected', 'false');
+  other.setAttribute('aria-selected', 'true');
+  h.api.detectTransition();
+  assert.equal(h.api.state.paused, true);
+
+  // A single Enable must rebind to the newly selected row.
+  assert.equal(h.api.enable(), true, 'one Enable binds the newly selected same-name row');
+  assert.equal(pendingA.aborted, true, 'the old chat reply cannot land');
+  assert.equal(h.api.state.chatBinding, 'conv-B');
+  const idB = h.api.state.conversationId;
+  assert.notEqual(idB, idA, 'distinct opaque conversation ids');
+
+  // Completing the stale request cannot send anything into chat A.
+  complete(pendingA, 'Bu mesaj A için gönderilmemeli.');
+  assert.equal(h.composer.textContent, '', 'the stale reply never reaches chat A');
+
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_B1`, 'ikinci kişi', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 2);
+  assert.equal(payloadOf(h, 1).conversationId, idB);
+  assert.notEqual(payloadOf(h, 1).conversationId, idA);
+});
+
+test('hunt8 2: Save settings keeps an already-flushed batch queued behind a reply', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60], ['waar.splitCount', 1]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  h.api.state.baselineAt = Date.now() - 120000;
+
+  // React-like Send control appears when the reply draft is inserted; a
+  // real Send consumes the draft and hides the control again.
+  let sendControl = null;
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!sendControl) sendControl = h.makeSendControl();
+    return originalSet(el, text);
+  };
+  h.api.dom.clickElement = () => {
+    h.composer.textContent = '';
+    if (sendControl) h.footer.removeChild(sendControl);
+  };
+
+  // First window flushes into an in-flight generation.
+  h.addRow(`false_${h.jid}_F0`, 'önceki', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  timers.fire(batchTimer(timers));
+  assert.equal(h.requests.length, 1, 'the first window is in flight');
+  const originalCid = payloadOf(h, 0).conversationId;
+
+  // Second window flushes into the queue behind that in-flight generation.
+  h.addRow(`false_${h.jid}_F1`, 'bir', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  h.addRow(`false_${h.jid}_F2`, 'iki', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  const secondTimer = timers.ids().find((id) => timers.delayOf(id) === 60000);
+  assert.ok(secondTimer, 'a second batch window is armed');
+  timers.fire(secondTimer);
+  assert.equal(h.api.state.queue.length, 1, 'the flushed batch waits in the queue');
+  assert.deepEqual(Array.from(h.api.state.queue[0].texts || []), ['bir', 'iki']);
+
+  // Save with unchanged Delay + Parts: no setting changed, so no work is lost.
+  trustedClick(panelButton(h, 'Ayarlar'));
+  const settings = settingsPanelOf(h);
+  const [delayInput, partsInput] = settings.querySelectorAll('input');
+  assert.equal(delayInput.value, '60');
+  assert.equal(partsInput.value, '1');
+  trustedClick(settings.querySelectorAll('button').find((b) => b.textContent === 'Save settings'));
+  assert.equal(h.api.state.queue.length, 1, 'Save settings keeps the already-flushed batch');
+  assert.notEqual(h.requests[0].aborted, true, 'Save does not abort in-flight work when nothing changed');
+
+  // The in-flight reply finishes; the flushed batch then generates exactly once.
+  complete(h.requests[0], 'Tamam');
+  assert.equal(h.requests.length, 2, 'exactly one follow-up reply');
+  assert.deepEqual(payloadOf(h, 1).messages, ['bir', 'iki']);
+  assert.equal(payloadOf(h, 1).conversationId, originalCid, 'the original conversationId survives');
+});
+
+test('hunt8 3: a cancel seeds the grace for a late exact own-text commit', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_GR1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  complete(h.requests[0], 'Tamam');
+
+  // Our draft is in the composer; no Send control yet, so the generation
+  // still owns it and its late React `input` has not been delivered.
+  assert.notEqual(h.api.state.pending, null);
+  assert.equal(h.api.state.pending.ownDraft, 'Tamam');
+  assert.equal(h.composer.textContent, 'Tamam');
+
+  // A cancellation lands between insertion and the late commit.
+  h.api.cancelPending('navigation-transition');
+  assert.equal(h.api.state.pending, null);
+  assert.equal(h.composer.textContent, '', 'the cancel cleared our exact draft');
+
+  // React's late `input` reports our exact text.
+  h.api.notifyComposerActivity('Tamam');
+  assert.equal(h.api.state.userTyping, false, 'the late own-text commit is not user typing');
+  assert.equal(h.api.state.lastCancelReason, 'navigation-transition', 'no spurious user-typing cancel');
+
+  // The next message still replies.
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_GR2`, 'ikinci soru', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the next message replies');
+});
+
+test('hunt8 4: a no-work settings save reports no stale Cancelled line', () => {
+  const h = makeBrowserHarness();
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  const status = () => visibleStatus(h);
+  assert.doesNotMatch(status(), /Cancelled:/, 'a clean Enable starts with no cancellation');
+
+  // Parts changes, but there is no in-flight work to cancel.
+  trustedClick(panelButton(h, 'Ayarlar'));
+  const settings = settingsPanelOf(h);
+  const [delayInput, partsInput] = settings.querySelectorAll('input');
+  delayInput.value = '0';
+  partsInput.value = '2';
+  trustedClick(settings.querySelectorAll('button').find((b) => b.textContent === 'Save settings'));
+  assert.equal(h.api.state.splitCount, 2);
+  assert.equal(h.api.state.lastCancelReason, '', 'a no-work save reports no stale cancellation');
+  assert.doesNotMatch(status(), /Cancelled:/);
+
+  // A genuine cancellation still reports.
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_CN1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  h.api.cancelPending('user-typing');
+  assert.match(h.api.state.lastCancelReason, /user-typing/);
+  assert.match(status(), /Cancelled:/);
+});
+
+test('hunt8 5: a blocked pump shows mapped status text, not a raw internal code', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_BL1`, 'bir'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_BL2`, 'iki'));
+  h.api.scan();
+  assert.equal(h.api.state.queue.length, 1, 'a follow-up waits behind the running reply');
+
+  // Swallow the final part's Send click: our exact draft stays in the composer
+  // and finishPending()/pumpQueue() hits the draft-in-composer block.
+  const originalClick = h.api.dom.clickElement;
+  let clicks = 0;
+  h.api.dom.clickElement = (el) => { clicks += 1; if (clicks === 1) originalClick(el); };
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  const gap = gapTimers(timers)[0];
+  assert.ok(gap, 'the inter-part gap timer exists');
+  timers.fire(gap);
+  assert.equal(h.fixture.composerText, 'İki', 'the swallowed final click left our draft');
+  assert.equal(h.api.state.pending, null, 'the generation finished');
+  assert.equal(h.api.state.queue.length, 1, 'the follow-up is still queued');
+
+  const view = h.fixture.statuses[h.fixture.statuses.length - 1];
+  assert.equal(view.blocked, 'There is a draft in the composer; nothing was sent.');
+  assert.doesNotMatch(view.blocked, /draft-in-composer|user-typing/, 'no raw code in status');
+});
+
+test('hunt8 7: a sync throw retries a batch with its original conversationId', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({
+    timers,
+    gmValues: [['waar.batchDelaySeconds', 60]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.state.conversationId, TEST_UUID);
+
+  // One synchronous transport throw: the dequeued item is restored and retried
+  // on a delayed timer instead of looping synchronously.
+  const realGM = h.sandbox.GM_xmlhttpRequest;
+  let throwsLeft = 1;
+  h.sandbox.GM_xmlhttpRequest = (details) => {
+    if (throwsLeft > 0) { throwsLeft -= 1; throw new Error('blocked'); }
+    return realGM(details);
+  };
+
+  // A batch bound to a different opaque id than the current chat, so a retry
+  // that falls back to state.conversationId is observable.
+  assert.equal(h.api.enqueueMessage('bir', OTHER_UUID, false), true);
+  assert.equal(h.api.enqueueMessage('iki', OTHER_UUID, false), true);
+  assert.equal(h.api.state.batch.conversationId, OTHER_UUID);
+  timers.fire(batchTimer(timers));
+  assert.equal(h.requests.length, 0, 'the first attempt threw synchronously');
+  assert.equal(h.api.state.queue.length, 1, 'the dequeued batch was restored');
+
+  const retry = timers.ids().find((id) => timers.delayOf(id) === 250);
+  assert.ok(retry, 'a bounded delayed retry is scheduled');
+  timers.fire(retry);
+  assert.equal(h.requests.length, 1, 'the retried batch reaches the companion');
+  assert.deepEqual(payloadOf(h, 0).messages, ['bir', 'iki']);
+  assert.equal(payloadOf(h, 0).conversationId, OTHER_UUID, 'the batch keeps its original conversationId');
+});

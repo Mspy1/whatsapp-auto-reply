@@ -918,7 +918,17 @@ export async function verifyIdToken(idToken, options = {}) {
   }
   if (!Array.isArray(keys)) throw new CompanionError('identity_verification_unavailable');
 
-  const jwk = keys.find((k) => isObject(k) && k.kid === header.kid && k.kty === 'RSA' && (k.use === undefined || k.use === 'sig'));
+  const findKey = (list) => list.find((k) => isObject(k) && k.kid === header.kid && k.kty === 'RSA' && (k.use === undefined || k.use === 'sig'));
+  let jwk = findKey(keys);
+  if (!jwk && typeof fetchJwks === 'function') {
+    // The cached JWKS may be stale after a provider signing-key rotation.
+    // Refetch ONCE and retry the lookup. A single retry (never a loop) keeps the
+    // work bounded even when the provider keeps serving a set without this kid;
+    // in that case verification fails cleanly with invalid_id_token.
+    keys = await fetchJwks({ refresh: true });
+    if (!Array.isArray(keys)) throw new CompanionError('identity_verification_unavailable');
+    jwk = findKey(keys);
+  }
   if (!jwk) throw new CompanionError('invalid_id_token');
 
   let key;
@@ -1078,8 +1088,11 @@ export function createProviderClient(options = {}) {
     return discoveryCache;
   }
 
-  async function fetchJwks() {
-    if (jwksCache) return jwksCache;
+  async function fetchJwks({ refresh = false } = {}) {
+    // `refresh` is used when verification hit an unknown kid: the cached signing
+    // set may predate a provider key rotation. Each call is still bounded by the
+    // same timeout/validation as the initial fetch, and callers only refresh once.
+    if (jwksCache && !refresh) return jwksCache;
     const cfg = await discover();
     let result;
     try {
@@ -1490,6 +1503,10 @@ export function createCompanion(options = {}) {
   // replacing the grant while the network call was in flight.
   let signingOut = false;
   let credentialGeneration = 0;
+  // signOut awaits every in-flight sign-in before deleting credentials. Without
+  // this, a sign-in launched before signOut could commit its fresh grant after
+  // signOut finished (or reset its guard) and resurrect a signed-out session.
+  const signInPromises = new Set();
   // Rotation spends the stored refresh token at the provider immediately. If a
   // signOut lands between the network call and the disk write, the rotated
   // grant never reaches disk and signOut must still revoke it. Keep the latest
@@ -2055,7 +2072,7 @@ export function createCompanion(options = {}) {
     };
   }
 
-  async function signIn({ signal } = {}) {
+  async function performSignIn({ signal } = {}) {
     const signInProvider = providers[defaultProviderId] ?? DEFAULT_PROVIDERS[DEFAULT_PROVIDER_ID];
     const client = clientFor(defaultProviderId);
     let hostRecord = await storage.get(HOST_FILE);
@@ -2142,12 +2159,21 @@ export function createCompanion(options = {}) {
         ...(model ? { model } : {}),
         savedAt: new Date(nowMs()).toISOString(),
       };
+      // A signOut may have started while the browser flow was in flight. It
+      // awaits this sign-in, so bailing out here (instead of committing a grant
+      // it is about to delete) is what keeps the session actually signed out.
+      if (signingOut) throw new CompanionError('not_connected');
       // Invalidate any in-flight refresh BEFORE committing the new grant. A
       // refresh snapshots the generation before its network call, so this bump
       // makes its assertWritable() fail and stops it overwriting the freshly
       // signed-in credentials with a stale rotated grant. signOut uses the same
       // generation and keeps its own bump.
       credentialGeneration += 1;
+      // A refresh that already cleared assertWritable can still be inside its
+      // disk write when the bump happens. Settle every in-flight refresh before
+      // writing so none can land after this commit and overwrite the new grant.
+      await Promise.allSettled([...refreshPromises.values()]);
+      if (signingOut) throw new CompanionError('not_connected');
       // Credentials go to the SAME provider-scoped file every reader uses.
       // With an extensible registry the default provider may be providerIds[0]
       // instead of `chatgpt`, so a hardcoded connection.json would be orphaned.
@@ -2157,6 +2183,16 @@ export function createCompanion(options = {}) {
     } finally {
       listener.close();
     }
+  }
+
+  async function signIn(options = {}) {
+    // Fail fast while a sign-out is in flight; the caller gets a clear mapped
+    // error and no browser flow / disk write is started that signOut must undo.
+    if (signingOut) throw new CompanionError('not_connected');
+    const pending = performSignIn(options);
+    signInPromises.add(pending);
+    try { return await pending; }
+    finally { signInPromises.delete(pending); }
   }
 
   async function signOut() {
@@ -2171,6 +2207,11 @@ export function createCompanion(options = {}) {
       // gone and resurrect a connected connection.json. performRefresh's guard
       // makes each of these settle with not_connected and no write.
       await Promise.allSettled([...refreshPromises.values()]);
+
+      // A sign-in launched before signOut must settle before we delete anything.
+      // Its own guard makes it reject instead of committing, so no fresh grant
+      // can land after these deletions (or after the finally resets the flag).
+      await Promise.allSettled([...signInPromises]);
 
       let hadRemoteSession = false;
       let remoteRevoked = true;
@@ -2200,7 +2241,6 @@ export function createCompanion(options = {}) {
         // The pre-rotation token is already spent; a provider may reject its
         // revocation without meaning the live grant survived sign-out.
         const spent = new Set(tracked?.spentToken ? [tracked.spentToken] : []);
-        let liveCount = 0;
         let liveFailures = 0;
         for (const { refreshToken, clientId } of candidates) {
           hadRemoteSession = true;
@@ -2210,14 +2250,13 @@ export function createCompanion(options = {}) {
           } catch {
             // Local removal always proceeds; the CLI reports what was confirmed.
           }
-          if (!spent.has(refreshToken)) {
-            liveCount += 1;
-            if (!ok) liveFailures += 1;
-          }
+          if (!spent.has(refreshToken) && !ok) liveFailures += 1;
         }
         // remoteRevoked describes the still-live grant, not an already-spent
-        // token whose revocation may legitimately fail.
-        if (liveCount === 0 || liveFailures > 0) remoteRevoked = false;
+        // token whose revocation may legitimately fail. A provider with NO
+        // candidates (never signed in) contributes no live failure and must not
+        // turn a successful revoke elsewhere into a false result.
+        if (liveFailures > 0) remoteRevoked = false;
         await storage.delete(connectionFileFor(id));
       }
       await storage.delete(REGISTRATION_FILE);

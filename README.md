@@ -51,7 +51,7 @@ The companion keeps a bounded local history (last 12 messages, 1,000 Unicode **c
 node companion.mjs clear-history <conversationId>
 ```
 
-`signout` removes OAuth credentials but intentionally keeps the local pairing secret and conversation history. Delete the `history_*.json` files in `%APPDATA%\whatsapp-auto-reply` if you want to wipe all memory.
+`signout` removes OAuth credentials but intentionally keeps the local pairing secret and conversation history. **Stop `serve` first**, then wipe a conversation with the `node companion.mjs clear-history <conversationId>` command shown above (repeat for each conversation id). `clear-history` runs in its own process and cannot invalidate the cache of a still-running `serve` — that server would rewrite `history_*.json` on its next reply. For the same reason, deleting `history_*.json` by hand only works when `serve` is stopped; a manual delete while it is live will be undone.
 
 ## Model & effort
 
