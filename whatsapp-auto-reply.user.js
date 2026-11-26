@@ -3167,6 +3167,9 @@
       event.preventDefault();
       enable();
     } else if (event.key === 'Escape' && inPanel(target)) {
+      // Our panel owns this Escape. Without preventDefault WhatsApp also sees
+      // it and closes the conversation, silently disarming the bot.
+      event.preventDefault();
       if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
         closeLogPanel();
         return; // keep focus on the Log disclosure, do not blur it

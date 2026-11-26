@@ -5010,3 +5010,22 @@ test('hunt2 8: a successful reply clears a stale lastError from the status', () 
   assert.equal(h.fixture.statuses[h.fixture.statuses.length - 1].error, '',
     'the status no longer shows the stale error');
 });
+
+test('hunt3: Escape inside the log panel is consumed so WhatsApp cannot close the chat (browser DOM)', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const logButton = panel.querySelectorAll('button').find((b) => b.textContent === 'Log');
+  const logPanel = panel.querySelectorAll('[class="waar-log"]')[0];
+  trustedClick(logButton);
+  assert.equal(logPanel.style.display, 'flex');
+  const closeButton = [...logPanel.querySelectorAll('button')].find((b) => b.textContent === 'Close');
+  assert.ok(closeButton, 'log panel has its own Close control');
+  const event = {
+    key: 'Escape', repeat: false, isTrusted: true, target: closeButton,
+    preventDefault() { this.prevented = true; }
+  };
+  h.api.deliverKey(event);
+  assert.equal(event.prevented, true, 'Escape is consumed, not forwarded to WhatsApp');
+  assert.equal(logPanel.style.display, 'none', 'log panel still closes');
+});
