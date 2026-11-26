@@ -3898,3 +3898,127 @@ describe('hunt8-fix: companion sign-in/sign-out and JWKS rotation', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// hunt9-fix: the JOINED reply (including its separator spaces) must obey the
+// same cap the userscript enforces, and a failed revoke of a "spent" token may
+// only be excused when a DISTINCT live token actually replaced it.
+// ---------------------------------------------------------------------------
+describe('hunt9-fix: joined reply cap and non-rotating sign-out revocation', () => {
+  const H9_SECRET = 'h9'.padEnd(43, '9');
+  const cap = LIMITS.maxReplyChars;
+
+  test('hunt9-fix 1: two parts whose content sums to the cap keep reply within 2000', () => {
+    const a = 'a'.repeat(1000);
+    const b = 'b'.repeat(1000);
+    assert.equal(charLength(a) + charLength(b), cap, 'part content sums exactly to the cap');
+    const out = splitReply(`${a}[[SPLIT]]${b}`, 2);
+    assert.ok(charLength(out.reply) <= cap,
+      `joined reply is ${charLength(out.reply)} code points (separator space was uncounted)`);
+    assert.equal(out.reply, out.parts.join(' '), 'reply and parts stay consistent');
+    assert.doesNotMatch(out.reply, /\[\[SPLIT\]\]/);
+  });
+
+  test('hunt9-fix 2: three parts whose content sums to the cap keep reply within 2000', () => {
+    const a = 'a'.repeat(666);
+    const b = 'b'.repeat(667);
+    const c = 'c'.repeat(667);
+    assert.equal(charLength(a) + charLength(b) + charLength(c), cap);
+    const out = splitReply(`${a}[[SPLIT]]${b}[[SPLIT]]${c}`, 3);
+    assert.ok(charLength(out.reply) <= cap,
+      `joined reply is ${charLength(out.reply)} code points (two separator spaces were uncounted)`);
+    assert.equal(out.reply, out.parts.join(' '), 'reply and parts stay consistent');
+    assert.doesNotMatch(out.reply, /\[\[SPLIT\]\]/);
+  });
+
+  test('hunt9-fix 2b: content over the cap still falls back to one truncated part', () => {
+    const a = 'a'.repeat(1500);
+    const b = 'b'.repeat(600);
+    const out = splitReply(`${a}[[SPLIT]]${b}`, 2);
+    assert.deepEqual(out.parts, [out.reply], 'over-cap input falls back to a single part');
+    assert.equal(charLength(out.reply), cap);
+    assert.doesNotMatch(out.reply, /\[\[SPLIT\]\]/);
+    assert.equal(charLength(splitReply(`${a}[[SPLIT]]${b}`, 1).reply), cap, 'single-part contract unchanged');
+  });
+
+  test('hunt9-fix 2c: ordinary two- and three-part replies keep their multi-part shape', () => {
+    const a = 'a'.repeat(1001);
+    const b = 'b'.repeat(900);
+    assert.deepEqual(splitReply(`${a}[[SPLIT]]${b}`, 2), { reply: `${a} ${b}`, parts: [a, b] });
+
+    const x = 'x'.repeat(600);
+    const y = 'y'.repeat(600);
+    const z = 'z'.repeat(600);
+    assert.deepEqual(splitReply(`${x}[[SPLIT]]${y}[[SPLIT]]${z}`, 3),
+      { reply: `${x} ${y} ${z}`, parts: [x, y, z] });
+  });
+
+  // Shared harness: force a refresh whose result is recorded in rotatedGrants
+  // but discarded from disk because signOut lands while it is in flight.
+  async function signOutWithRotatedGrant(refreshResult, revokeImpl) {
+    const storage = connectedStorage();
+    const conn = await storage.get('connection.json');
+    conn.expiresAt = Date.now() - 1000;
+    await storage.set('connection.json', conn);
+
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let markStarted;
+    const started = new Promise((r) => { markStarted = r; });
+    const revoked = [];
+    const provider = fakeProvider({
+      async refreshToken() {
+        markStarted();
+        await gate;
+        return refreshResult;
+      },
+      async revoke({ refreshToken }) {
+        revoked.push(refreshToken);
+        return revokeImpl(refreshToken);
+      },
+    });
+    const companion = createCompanion({ port: 0, pairingSecret: H9_SECRET, storage, provider, log: () => {} });
+    try {
+      await companion.start();
+      const post = raw(companion.address().port, {
+        headers: authHeader(H9_SECRET), body: JSON.stringify({ message: 'hi', availability: 'free' }),
+      }).catch(() => null);
+      await started;
+      const signout = companion.signOut();
+      release();
+      const [res, out] = await Promise.all([post, signout]);
+      assert.equal(res?.status, 503);
+      assert.equal(await storage.get('connection.json'), null, 'no credential file remains');
+      return { out, revoked };
+    } finally {
+      release();
+      await companion.stop();
+    }
+  }
+
+  test('hunt9-fix 3: a non-rotating provider with a failed revoke is NOT remotely revoked', async () => {
+    // The provider "rotates" to the SAME token, so tracked.refreshToken ===
+    // tracked.spentToken and that token is the only live grant. Its failed
+    // revoke must not be excused as a spent token.
+    const { out, revoked } = await signOutWithRotatedGrant(
+      { accessToken: 'at2', refreshToken: 'rt', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') },
+      () => { throw new CompanionError('revocation_failed'); },
+    );
+    assert.deepEqual(revoked, ['rt'], 'the only live token is revoke-attempted');
+    assert.deepEqual(out, { remoteRevoked: false, hadRemoteSession: true },
+      'a failed revoke of the only live token cannot be excused as spent');
+  });
+
+  test('hunt9-fix 4: a rotating provider keeps remoteRevoked when only the spent token fails', async () => {
+    const { out, revoked } = await signOutWithRotatedGrant(
+      { accessToken: 'at2', refreshToken: 'rt-live-h9', expiresAt: Date.now() + 3_600_000, scopes: SCOPES.split(' ') },
+      (token) => {
+        if (token === 'rt') throw new CompanionError('revocation_failed'); // already spent
+        return true;
+      },
+    );
+    assert.deepEqual(revoked.slice().sort(), ['rt', 'rt-live-h9'].sort());
+    assert.deepEqual(out, { remoteRevoked: true, hadRemoteSession: true },
+      'the distinct live token revoked cleanly, so the spent-token failure is excusable');
+  });
+});

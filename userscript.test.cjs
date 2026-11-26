@@ -6220,3 +6220,239 @@ test('hunt8 7: a sync throw retries a batch with its original conversationId', (
   assert.deepEqual(payloadOf(h, 0).messages, ['bir', 'iki']);
   assert.equal(payloadOf(h, 0).conversationId, OTHER_UUID, 'the batch keeps its original conversationId');
 });
+
+// ---------------------------------------------------------------------------
+// hunt9 - read-only hunt fixes on main 1e935a7 (batch window, confirm-window
+// draft ownership, self-marker names, stale cancel status, self-test throw).
+// ---------------------------------------------------------------------------
+
+test('hunt9 1: saving unchanged settings does not re-arm the first-message window', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({
+    timers,
+    header: 'Ali Veli',
+    gmValues: [['waar.batchDelaySeconds', 60], ['waar.splitCount', 1]],
+    crypto: { randomUUID: () => TEST_UUID },
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  h.addRow(`false_${h.jid}_W1`, 'bir', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  h.addRow(`false_${h.jid}_W2`, 'iki', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.deepEqual(Array.from(h.api.state.batch.texts), ['bir', 'iki']);
+  const originalTimer = batchTimer(timers);
+
+  // Save the exact same Delay and Parts: the window started at the FIRST
+  // eligible message and must keep that timer, no matter how often Save runs.
+  trustedClick(panelButton(h, 'Ayarlar'));
+  const settings = settingsPanelOf(h);
+  const [delayInput, partsInput] = settings.querySelectorAll('input');
+  assert.equal(delayInput.value, '60');
+  assert.equal(partsInput.value, '1');
+  const save = () => trustedClick(settings.querySelectorAll('button').find((b) => b.textContent === 'Save settings'));
+  save();
+
+  assert.equal(h.api.state.batch.timer, originalTimer, 'the original timer still owns the window');
+  assert.deepEqual(timers.ids().filter((id) => timers.delayOf(id) === 60000), [originalTimer],
+    'no new 60s timer was armed by the no-op Save');
+  save();
+  assert.equal(h.api.state.batch.timer, originalTimer, 'a second no-op Save also preserves it');
+  assert.deepEqual(timers.ids().filter((id) => timers.delayOf(id) === 60000), [originalTimer]);
+
+  // A genuine change still re-arms against the same buffered texts.
+  delayInput.value = '30';
+  save();
+  assert.equal(h.api.state.batchDelaySeconds, 30);
+  assert.equal(timers.fire(originalTimer), false, 'the stale 60s timer cannot fire');
+  const rearmed = timers.ids().find((id) => timers.delayOf(id) === 30000);
+  assert.ok(rearmed, 'a real delay change re-arms the window');
+  assert.equal(h.requests.length, 0, 'no POST before the new window elapses');
+  assert.equal(timers.fire(rearmed), true);
+  assert.equal(h.requests.length, 1, 'the preserved texts flush exactly once');
+  assert.deepEqual(payloadOf(h, 0).messages, ['bir', 'iki']);
+});
+
+test('hunt9 2: cancelling inside a swallowed non-final Send clears our exact draft', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H9C1`, 'bir'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+
+  // The first part's Send click is swallowed: the composer still holds the
+  // exact draft we inserted and afterPartSent() is inside confirmSend().
+  let clicks = 0;
+  h.api.dom.clickElement = () => { clicks += 1; };
+  completeParts(h.requests[0], ['Bir', 'Iki']);
+  assert.ok(clicks >= 1, 'a Send click really happened');
+  assert.equal(h.fixture.composerText, 'Bir', 'the swallowed click left our draft');
+  const pending = h.api.state.pending;
+  assert.ok(pending, 'the confirm window still owns a pending generation');
+  assert.equal(pending.draftEditable, null, 'afterPartSent released the active draft reference');
+  assert.equal(pending.ownDraft, '', 'afterPartSent released the active draft text');
+
+  // A cancellation inside the confirm window kills the confirm timer, so the
+  // cancel itself must clear our exact draft instead of stranding it.
+  h.api.cancelPending('navigation-transition');
+  assert.equal(h.api.state.pending, null);
+  assert.equal(h.fixture.composerText, '', 'no draft remains for the next reply');
+  assert.equal(timers.ids().filter((id) => timers.delayOf(id) === 100).length, 0,
+    'the confirm tick was stopped');
+
+  // Exact-text cleanup must never delete genuine user text.
+  h.fixture.composerText = 'gercek kullanici metni';
+  h.fixture.sendControl = h.fixture.sendEl;
+  for (const id of timers.ids().slice()) timers.fire(id);
+  assert.equal(h.fixture.composerText, 'gercek kullanici metni', 'genuine user text survives');
+
+  // The next incoming message still replies.
+  h.fixture.composerText = '';
+  h.fixture.sendControl = null;
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_H9C2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'the next message replies');
+});
+
+test('hunt9 3: you/sen inside a contact name is incoming; a You stamp stays outgoing', () => {
+  const h = makeBrowserHarness({ header: 'Ali Sen' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  armFreshness(h);
+
+  // The contact's OWN name carries the word "sen": it must not be mistaken for
+  // our outgoing self-marker and skip the message.
+  h.addRow(`false_${h.jid}_H9S1`, 'yeni mesaj', {
+    noDirection: true, explorer: true, sender: 'Ali Sen', timeISO: isoAgo(60000)
+  });
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'Ali Sen incoming text is replied to');
+  assert.equal(payloadOf(h, 0).message, 'yeni mesaj');
+
+  // Each of the reported names is an exact incoming stamp match.
+  for (const name of ['Sen', 'Ali Sen', 'You Ali']) {
+    const direction = h.api.stampDirection({ senderLabel: name }, name);
+    assert.equal(direction.known, true, `${name} stamp is known`);
+    assert.equal(direction.incoming, true, `${name} stamp is incoming`);
+    assert.equal(direction.source, 'stamp');
+  }
+
+  // A genuine outgoing "You" stamp is still classified outgoing by its class;
+  // the self-marker's existing "unverifiable" result is unchanged.
+  const outgoing = h.api.rowDirection({ senderLabel: 'You', directionClass: 'message-out' }, 'Ali Sen');
+  assert.equal(outgoing.known, true);
+  assert.equal(outgoing.incoming, false);
+  assert.equal(outgoing.source, 'class');
+  assert.equal(h.api.stampDirection({ senderLabel: 'You' }, 'Ali Sen').known, false);
+});
+
+test('hunt9 4: a successful reply clears the stale Cancelled status line', () => {
+  const h = makeBrowserHarness({ header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+
+  // A genuine cancellation publishes a terminal status line.
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_H9R1`, 'selam', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  h.api.cancelPending('user-typing');
+  assert.match(h.api.state.lastCancelReason, /user-typing/);
+  assert.match(visibleStatus(h), /Cancelled:/, 'the genuine cancel is shown');
+
+  // A real Send consumes the next draft so the reply finishes successfully.
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => {
+    if (!h.footer.querySelectorAll('button').length) h.makeSendControl();
+    return originalSet(el, text);
+  };
+  h.api.dom.clickElement = () => {
+    h.composer.textContent = '';
+    h.footer.querySelectorAll('button').forEach((b) => h.footer.removeChild(b));
+  };
+
+  armFreshness(h);
+  h.addRow(`false_${h.jid}_H9R2`, 'ikinci soru', { timeISO: isoAgo(60000) });
+  h.api.scan();
+  assert.equal(h.requests.length, 2);
+  complete(h.requests[1], 'Tamam');
+
+  assert.equal(h.api.state.lastCancelReason, '', 'a successful reply resolves the earlier cancel');
+  assert.doesNotMatch(visibleStatus(h), /Cancelled:/, 'no stale Cancelled line remains');
+  assert.equal(h.composer.textContent, '', 'the successful draft was consumed');
+});
+
+test('hunt9 5: exhausted sync transport throws end a self-test in terminal failure', () => {
+  const timers = makeFakeTimers();
+  const h = makeBrowserHarness({ timers, header: 'Ali Veli' });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+
+  let attempts = 0;
+  h.sandbox.GM_xmlhttpRequest = (details) => {
+    assert.match(String(details.url), /\/reply\b/, 'only a /reply attempt throws');
+    attempts += 1;
+    throw new Error('transport down');
+  };
+  assert.ok(h.api.sendTestMessage(), 'the self-test starts');
+  assert.ok(attempts >= 1, 'the first /reply attempt threw synchronously');
+  assert.equal(h.requests.length, 0, 'nothing reached the companion');
+
+  // Retry behaviour is unchanged: each throw re-queues the synthetic item. The
+  // end-of-scan pump may consume some retries immediately; drain any remaining
+  // delayed retries until the bounded budget is exhausted.
+  let guard = 0;
+  while (h.api.state.transportFailures < 3 && guard < 5) {
+    const retry = timers.ids().find((id) => timers.delayOf(id) === 250);
+    assert.ok(retry, `retry ${guard + 1} is scheduled`);
+    assert.equal(timers.fire(retry), true);
+    guard += 1;
+  }
+  assert.ok(attempts > 1, 'the self-test really retried before failing');
+  assert.equal(h.api.state.transportFailures, 3, 'the retry budget was consumed');
+  assert.equal(h.api.state.queue.length, 0, 'the dropped item is not retried forever');
+
+  // No synthetic row, no "running" status, no 25s backstop wait.
+  assert.equal(h.api.state.testRowId, '', 'no synthetic row is left');
+  assert.doesNotMatch(h.api.state.testStatus, /running/i, 'the status is terminal');
+  assert.match(h.api.state.testStatus, /failed/i);
+  assert.match(visibleStatus(h), /Test message failed/);
+  assert.doesNotMatch(visibleStatus(h), /Test message running/);
+
+  // A throw that is followed by a genuine success still reports success.
+  const retryTimers = makeFakeTimers();
+  const ok = makeBrowserHarness({ timers: retryTimers, header: 'Ali Veli' });
+  configure(ok);
+  assert.equal(ok.api.enable(), true);
+  let throwOnce = true;
+  const realGM = ok.sandbox.GM_xmlhttpRequest;
+  ok.sandbox.GM_xmlhttpRequest = (details) => {
+    if (throwOnce) { throwOnce = false; throw new Error('transient'); }
+    return realGM(details);
+  };
+  const originalSet = ok.api.dom.setElementText;
+  ok.api.dom.setElementText = (el, text) => {
+    if (!ok.footer.querySelectorAll('button').length) ok.makeSendControl();
+    return originalSet(el, text);
+  };
+  ok.api.dom.clickElement = () => {
+    ok.composer.textContent = '';
+    ok.footer.querySelectorAll('button').forEach((b) => ok.footer.removeChild(b));
+  };
+  assert.ok(ok.api.sendTestMessage());
+  assert.ok(retryTimers.ids().some((id) => retryTimers.delayOf(id) === 250),
+    'the transient throw still schedules a bounded retry');
+  assert.equal(ok.requests.length, 1, 'the retried self-test reaches the companion');
+  assert.doesNotMatch(ok.api.state.testStatus, /failed/i,
+    'a transient throw does not publish a terminal failure');
+  complete(ok.requests[0], 'Tamam');
+  assert.equal(ok.api.state.testRowId, '');
+  assert.match(ok.api.state.testStatus, /Test message sent/, 'genuine success is intact');
+  assert.doesNotMatch(ok.api.state.testStatus, /failed/i);
+});

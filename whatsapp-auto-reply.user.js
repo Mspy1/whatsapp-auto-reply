@@ -1067,8 +1067,12 @@
     var sender = stampKey(row.senderLabel);
     var expected = stampKey(expectedName);
     if (!sender || !expected) return { known: false };
-    if (/(^|\s)(you|sen)(\s|$)/.test(sender)) return { known: false }; // self marker
+    // The exact selected-contact stamp decides incoming FIRST. A contact may
+    // legitimately be named "Sen", "Ali Sen" or "You Ali"; the self-marker test
+    // belongs only to a stamp that is NOT the contact's own name. Applying it to
+    // the incoming stamp skipped every one of those messages.
     if (sender === expected) return { known: true, incoming: true, source: 'stamp' };
+    if (/(^|\s)(you|sen)(\s|$)/.test(sender)) return { known: false }; // outgoing self marker
     return { known: true, incoming: false, source: 'stamp-other' };
   }
   // System stamps are not a person speaking. They must never be silently
@@ -1653,9 +1657,16 @@
     var hadQueue = state.queue.length > 0;
     var hadWork = !!(hadBatch || hadTestRow || pending || hadQueue);
     // Clear only the exact draft we inserted, even if cancellation came from
-    // an external epoch/recipient/typing change while a part was pending.
-    if (pending && pending.draftEditable && typeof pending.ownDraft === 'string') {
-      clearOwnDraftSmart(pending.draftEditable, pending.ownDraft);
+    // an external epoch/recipient/typing change while a part was pending. A
+    // non-final part hands ownership to confirmSend(), which releases the
+    // ACTIVE draft fields but keeps the exact text + editable here: stopTimer()
+    // below kills the confirm cleanup, so cancel must clear a swallowed draft
+    // itself. clearOwnDraftSmart still removes ONLY our exact text.
+    var cancelEditable = pending && (pending.draftEditable || pending.confirmEditable);
+    var cancelDraft = pending && (typeof pending.ownDraft === 'string' && pending.ownDraft
+      ? pending.ownDraft : pending.confirmDraft);
+    if (cancelEditable && typeof cancelDraft === 'string' && cancelDraft) {
+      clearOwnDraftSmart(cancelEditable, cancelDraft);
     }
     // A cancel can land after our draft was inserted but before React's late
     // `input` commit. finishPending() seeds this grace; cancel must too, or
@@ -1964,9 +1975,12 @@
       return false;
     }
     gmSet(BATCH_DELAY_KEY, seconds);
-    // A saved delay must not silently drop an open window. Re-arm the buffer
-    // with the new delay so every incoming text is still generated, once.
-    if (state.batch) {
+    // saveSettings() routes through this setter on EVERY Save. Re-arming an
+    // open window unconditionally restarts the fixed "first eligible message"
+    // timer, so repeated unchanged saves could buffer a message indefinitely.
+    // Only a real delay change re-arms; the buffered texts are preserved.
+    var delayChanged = seconds !== state.batchDelaySeconds;
+    if (delayChanged && state.batch) {
       if (state.batch.timer) {
         try { clearTimeout(state.batch.timer); } catch (e) { /* noop */ }
       }
@@ -2429,7 +2443,11 @@
     else removeTestRow('');
     stopTimer();
     state.pending = null;
-    if (reason) state.lastCancelReason = reason;
+    // A reasonless finish is a completed reply: it resolves a cancellation
+    // reported earlier (e.g. disable/pairing/user-typing), so the status must
+    // stop publishing a cancellation that has already been worked through.
+    // Failure/cancel finishes keep their own terminal reason.
+    state.lastCancelReason = reason || '';
     render();
     pumpQueue();
   }
@@ -2579,6 +2597,12 @@
       state.sendConfirmTimer = null;
       if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) {
         state.sendConfirmDeadline = 0;
+        // The click is confirmed: release the preserved draft ownership so a
+        // later cancel cannot clear anything from an already-consumed part.
+        if (state.pending) {
+          state.pending.confirmDraft = '';
+          state.pending.confirmEditable = null;
+        }
         done();
         return;
       }
@@ -2640,6 +2664,12 @@
       finishPending('');
       return;
     }
+    // This non-final part's click is still being verified. Keep its exact text
+    // and editable until confirmation so cancelPending() can clear a swallowed
+    // draft; ACTIVE ownership was released above so a late commit of this part
+    // is not exempt while the next part is inserted.
+    pending.confirmDraft = reply;
+    pending.confirmEditable = editable;
     // Do not insert the next part until this click is confirmed by an empty
     // composer / consumed Send control. No blind retry on failure.
     confirmSend(token, editable, reply, function () { sendPart(token, parts, index + 1); });
@@ -3039,9 +3069,14 @@
             ? { texts: message, conversationId: conversationId }
             : message);
         setTimeout(function () { pumpQueue(); }, TRANSPORT_RETRY_DELAY_MS);
+      } else if (testOnly === true) {
+        // Past the cap the dequeued item is intentionally dropped: no
+        // synchronous retry, no endless self-healing timer chain. A self-test
+        // must not sit at "Test message running" until the 25s row backstop,
+        // so end it here while the synthetic row is still live. A retry that
+        // reaches the companion still owns the genuine success/cancel status.
+        removeTestRow('Test message failed: ' + reasonText('companion-unavailable'));
       }
-      // Past the cap the dequeued item is intentionally dropped; there is no
-      // synchronous retry and no endless self-healing timer chain.
       render();
       return;
     }

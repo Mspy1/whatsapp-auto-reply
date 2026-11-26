@@ -578,14 +578,16 @@ export function buildInstructions(availabilityNote, personality, splitCount) {
  * Validate a model's split output. The literal SPLIT_MARKER is the contract.
  * One up to `requested` parts is valid (the model may legitimately use fewer);
  * more parts than requested, an empty part, or an over-long part/total falls
- * back to ONE part (with markers removed) instead of failing inference.
+ * back to ONE part (with markers removed) instead of failing inference. The
+ * total counts the JOINED reply, including its (n-1) separator spaces, because
+ * that is the exact string the userscript validates before reading `parts`.
  */
 export function splitReply(text, splitCount = 1) {
   const src = typeof text === 'string' ? text : '';
   const requested = splitPartLimit(splitCount, 1);
-  // One configured cap governs the single reply, each part and the total:
-  // parseResponsesStream already slices generated text to maxReplyChars, so
-  // valid 1001-2000 char generations must survive here too.
+  // One configured cap governs the single reply, each part and the joined
+  // total: parseResponsesStream already slices generated text to
+  // maxReplyChars, so valid 1001-2000 char generations must survive here too.
   const maxChars = LIMITS.maxReplyChars;
   const capChars = (value, max) => Array.from(value).slice(0, max).join('');
   const single = capChars(src.split(SPLIT_MARKER).join(' ').replace(/\s+/g, ' ').trim(), maxChars);
@@ -596,8 +598,14 @@ export function splitReply(text, splitCount = 1) {
   if (parts.length > requested) return fallback();
   if (parts.some((part) => !part)) return fallback();
   if (parts.some((part) => Array.from(part).length > maxChars)) return fallback();
-  if (parts.reduce((sum, part) => sum + Array.from(part).length, 0) > maxChars) return fallback();
-  return { reply: parts.join(' '), parts };
+  // The userscript rejects `reply` by code-point length BEFORE it considers
+  // `parts`. Join first, then charge the separators to the same cap: counting
+  // only the part lengths let 1000+1000 (2001 joined) or 666+667+667 (2002)
+  // through, and the userscript dropped the otherwise valid reply. Over the
+  // joined cap we keep the existing fallback (one truncated, marker-free part).
+  const reply = parts.join(' ');
+  if (Array.from(reply).length > maxChars) return fallback();
+  return { reply, parts };
 }
 
 export function buildInferenceBody({ message, messages, availability, instructions, history, splitCount }, model, limits = LIMITS, effort) {
@@ -2239,8 +2247,13 @@ export function createCompanion(options = {}) {
         add(diskToken, conn?.clientId);
         if (tracked) add(tracked.refreshToken, tracked.clientId ?? conn?.clientId);
         // The pre-rotation token is already spent; a provider may reject its
-        // revocation without meaning the live grant survived sign-out.
-        const spent = new Set(tracked?.spentToken ? [tracked.spentToken] : []);
+        // revocation without meaning the live grant survived sign-out. But the
+        // exemption only holds when a DISTINCT token actually replaced it: a
+        // non-rotating provider returns the same refresh token from refresh(),
+        // so tracked.refreshToken === tracked.spentToken and that token is the
+        // ONLY live grant — its failed revoke must count as a live failure.
+        const rotating = !!tracked && tracked.refreshToken !== tracked.spentToken;
+        const spent = new Set(rotating && tracked.spentToken ? [tracked.spentToken] : []);
         let liveFailures = 0;
         for (const { refreshToken, clientId } of candidates) {
           hadRemoteSession = true;
