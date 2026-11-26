@@ -1577,7 +1577,7 @@ test('panel keeps Enable, Disable, the self-test, secret, disclosure and one AI 
   const buttons = panel.querySelectorAll('button');
   assert.deepEqual(buttons.map((b) => b.textContent), [
     'Enable for this contact', 'Disable', 'Minimize', 'Test Mesajı Yolla', 'Log', 'Clear log',
-    'Save secret', 'Ayarlar', 'Save settings', 'Model & effort', 'Close'
+    'Close', 'Save secret', 'Ayarlar', 'Save settings', 'Model & effort', 'Close'
   ]);
   assert.doesNotMatch(buttons.map((b) => b.textContent).join(' | '),
     /dry|live|pause|resume|confirm|back to/i);
@@ -4781,8 +4781,232 @@ test('internal log does not render identity details from dynamic cancel reasons 
   const h = makeBrowserHarness();
   h.api.setSecret('pair-secret-123');
   h.api.enable();
+  // A cancellation is only logged when there is real pending work to clear;
+  // create a generation first, then cancel it with the dynamic reason.
+  h.api.enqueueMessage('naber?', h.api.state.conversationId, true, true);
+  assert.notEqual(h.api.state.pending, null, 'a generation is pending');
   h.api.cancelPending('selected-chat-row-mismatch: header="Ali Veli" selected-row="Başka Kişi" titles="Ali Veli"');
   const body = h.body.querySelectorAll('[class="waar-log-body"]')[0];
   assert.match(body.textContent, /cancelled/i, 'cancellation is logged');
   assert.doesNotMatch(body.textContent, /Ali Veli|Başka Kişi/, 'identity details are never logged');
+});
+
+// ---------------------------------------------------------------------------
+// hunt2: eight confirmed issues (TDD red first)
+// ---------------------------------------------------------------------------
+
+test('hunt2 1: E never arms from a button or with any modifier', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const buttons = panel.querySelectorAll('button');
+  const logButton = buttons.find((b) => b.textContent === 'Log');
+  const clearLogButton = buttons.find((b) => b.textContent === 'Clear log');
+  const key = (k, extra = {}) => ({ key: k, repeat: false, isTrusted: true, preventDefault() {}, ...extra });
+
+  h.api.deliverKey(key('e', { target: clearLogButton }));
+  assert.equal(h.api.state.paused, true, 'E on Clear log does not arm');
+  h.api.deliverKey(key('E', { target: logButton }));
+  assert.equal(h.api.state.paused, true, 'E on Log does not arm');
+  h.api.deliverKey(key('e', { ctrlKey: true, target: panel }));
+  h.api.deliverKey(key('e', { altKey: true, target: panel }));
+  h.api.deliverKey(key('e', { metaKey: true, target: panel }));
+  h.api.deliverKey(key('e', { shiftKey: true, target: panel }));
+  assert.equal(h.api.state.paused, true, 'modified E never arms');
+
+  h.api.deliverKey(key('e', { target: panel }));
+  assert.equal(h.api.state.paused, false, 'plain E on a non-control panel target still arms');
+});
+
+test('hunt2 2: cancelPending logs only when pending/batch/test work was cleared', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.enable();
+  const body = h.body.querySelectorAll('[class="waar-log-body"]')[0];
+  const cancellations = () => (body.textContent.match(/cancelled/g) || []).length;
+
+  h.api.cancelPending('pointer-navigation');
+  h.api.cancelPending('navigation-intent');
+  h.api.cancelPending('beforeinput');
+  assert.equal(cancellations(), 0, 'no-op cancellations do not flood the bounded log');
+
+  h.api.enqueueMessage('naber?', h.api.state.conversationId, true, true);
+  assert.notEqual(h.api.state.pending, null, 'real work is now pending');
+  h.api.cancelPending('navigation-intent');
+  assert.equal(cancellations(), 1, 'a real cancellation is still logged');
+});
+
+test('hunt2 3: Escape and the in-panel Close control close the log', () => {
+  const h = makeBrowserHarness();
+  const panel = h.body.querySelectorAll('[role="group"]')[0];
+  const logButton = panel.querySelectorAll('button').find((b) => b.textContent === 'Log');
+  const logPanel = panel.querySelectorAll('[class="waar-log"]')[0];
+  const closeButton = logPanel.querySelectorAll('button').find((b) => b.textContent === 'Close');
+  assert.ok(closeButton, 'the log panel has its own Close control');
+  const key = (k, extra = {}) => ({ key: k, repeat: false, isTrusted: true, preventDefault() {}, ...extra });
+
+  trustedClick(logButton);
+  assert.equal(logPanel.style.display, 'flex');
+  h.api.deliverKey(key('Escape', { target: closeButton }));
+  assert.equal(logPanel.style.display, 'none', 'Escape inside the log hides it');
+  assert.equal(logButton.focused, true, 'focus returns to the Log disclosure');
+
+  trustedClick(logButton);
+  trustedClick(closeButton);
+  assert.equal(logPanel.style.display, 'none', 'the in-panel Close button hides it');
+  assert.equal(logButton.focused, true, 'focus returns to the Log disclosure again');
+});
+
+test('hunt2 4: the log scrolls to the newest event after rendering', () => {
+  const h = makeBrowserHarness();
+  h.api.setSecret('pair-secret-123');
+  h.api.enable();
+  const logPanel = h.body.querySelectorAll('[class="waar-log"]')[0];
+  logPanel.scrollHeight = 4000;
+  for (let i = 0; i < 16; i += 1) {
+    h.api.enqueueMessage(`naber-${i}`, h.api.state.conversationId, true, true);
+    h.api.cancelPending('navigation-intent');
+  }
+  assert.ok(h.api.state.logEntries.length > 30, 'more than 30 events were logged');
+  assert.equal(logPanel.scrollTop, 4000, 'the scroll container is pinned to the newest event');
+});
+
+test('hunt2 5: Disable/Enable of the same contact seeds exactly once', () => {
+  const h = makeHarness({ crypto: uuidCrypto([TEST_UUID]) });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.seedRequests.length, 1);
+  assert.ok(JSON.parse(h.seedRequests[0].details.data).messages.length > 0);
+
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_NEW1`, 'yeni mesaj'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1, 'a reply was generated with the seeded history');
+
+  h.api.disable();
+  h.api.enable();
+  assert.equal(h.seedRequests.length, 1, 're-enable never replaces companion history');
+  assert.doesNotMatch(h.seedRequests[0].details.data, /yeni mesaj|ikinci mesaj/,
+    'newly visible rows are never re-seeded on re-enable');
+
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_NEW2`, 'ikinci mesaj'));
+  h.api.scan();
+  assert.equal(h.requests.length, 2, 'recent /reply history survived the re-enable');
+});
+
+test('hunt2 5b: no seed request is sent when no row is eligible', () => {
+  const h = makeHarness({
+    rows: [makeRow('14155550100@c.us', 'false_14155550100@c.us_MEDIA', { text: '', hasText: false })],
+    crypto: uuidCrypto([TEST_UUID])
+  });
+  configure(h);
+  assert.equal(h.api.enable(), true);
+  assert.equal(h.api.seedMessages().length, 0, 'no row is eligible for seeding');
+  assert.equal(h.seedRequests.length, 0, 'an empty messages array is never posted');
+});
+
+test('hunt2 6: a swallowed final-part click still pumps the queued message', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers, gmValues: [['waar.splitCount', 2]] });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_SF1`, 'selam'));
+  h.api.scan();
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_SF2`, 'ikinci soru'));
+  h.api.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.api.state.queue.length, 1, 'the second message is queued');
+
+  const originalClick = h.api.dom.clickElement;
+  let clicks = 0;
+  h.api.dom.clickElement = (el) => {
+    clicks += 1;
+    if (clicks === 1) originalClick(el); // part 1 is confirmed normally
+    // the FINAL part's click is swallowed by the page
+  };
+  const inserted = [];
+  const originalSet = h.api.dom.setElementText;
+  h.api.dom.setElementText = (el, text) => { inserted.push(text); return originalSet(el, text); };
+
+  completeParts(h.requests[0], ['Bir', 'İki']);
+  assert.deepEqual(inserted, ['Bir'], 'part 1 inserted and confirmed');
+  const gap = timers.ids().find((id) => timers.delayOf(id) >= GAP_MIN && timers.delayOf(id) <= GAP_MAX);
+  assert.ok(gap, 'the inter-part gap timer exists');
+  assert.equal(timers.fire(gap), true);
+  assert.deepEqual(inserted, ['Bir', 'İki'], 'the final part was inserted');
+  assert.equal(h.fixture.composerText, 'İki', 'the swallowed click left our exact draft');
+  assert.equal(h.requests.length, 1, 'the queue is blocked while the draft is stranded');
+
+  const RealDate = Date;
+  const nowMs = Date.now() + 2000;
+  h.sandbox.Date = class extends RealDate { static now() { return nowMs; } };
+  for (let i = 0; i < 16; i += 1) {
+    const tick = timers.ids().find((id) => timers.delayOf(id) === 100);
+    if (!tick) break;
+    timers.fire(tick);
+  }
+  assert.equal(h.fixture.composerText, '', 'the exact own draft was cleared');
+  assert.equal(h.requests.length, 2, 'the queued message generated with no manual gesture');
+  assert.equal(JSON.parse(h.requests[1].details.data).message, 'ikinci soru');
+});
+
+test('hunt2 7: transport failure retries once, then stops at the cap', () => {
+  const timers = makeFakeTimers();
+  const h = makeHarness({ timers });
+  configure(h);
+  h.api.enable();
+  armFreshness(h);
+  const realGM = h.sandbox.GM_xmlhttpRequest;
+  let throwsLeft = 1;
+  h.sandbox.GM_xmlhttpRequest = (details) => {
+    if (throwsLeft > 0) { throwsLeft -= 1; throw new Error('blocked'); }
+    return realGM(details);
+  };
+  h.api.enqueueMessage('selam', h.api.state.conversationId, true, true);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.api.state.queue.length, 1, 'the dequeued message is restored');
+  const retry = timers.ids().find((id) => timers.delayOf(id) === 250);
+  assert.ok(retry, 'a bounded delayed retry was scheduled, never a synchronous loop');
+  assert.equal(timers.fire(retry), true);
+  assert.equal(h.requests.length, 1, 'the retried message is sent');
+  completeParts(h.requests[0], ['Yeniden cevap']);
+  finishWait(h);
+  assert.equal(h.fixture.sendClicks, 1);
+
+  const stuckTimers = makeFakeTimers();
+  const stuck = makeHarness({ timers: stuckTimers });
+  configure(stuck);
+  stuck.api.enable();
+  armFreshness(stuck);
+  stuck.sandbox.GM_xmlhttpRequest = () => { throw new Error('blocked'); };
+  stuck.api.enqueueMessage('selam', stuck.api.state.conversationId, true, true);
+  let rounds = 0;
+  for (;;) {
+    const next = stuckTimers.ids().find((id) => stuckTimers.delayOf(id) === 250);
+    if (!next) break;
+    assert.equal(stuckTimers.fire(next), true);
+    rounds += 1;
+    assert.ok(rounds <= 5, 'the retry loop is bounded');
+  }
+  assert.equal(stuck.requests.length, 0, 'no request escaped the repeated failure');
+  assert.equal(stuck.api.state.queue.length, 0, 'the message is dropped after the cap');
+  assert.equal(stuck.api.state.lastError, 'companion-unavailable');
+});
+
+test('hunt2 8: a successful reply clears a stale lastError from the status', () => {
+  const h = makeHarness();
+  configure(h);
+  h.api.enable();
+  h.api.state.lastError = 'companion-unavailable';
+  h.api.render();
+  assert.match(h.fixture.statuses[h.fixture.statuses.length - 1].error, /companion|unavailable/i);
+
+  armFreshness(h);
+  h.fixture.rows.push(freshRow(h.jid, `false_${h.jid}_CLEAR`, 'selam'));
+  h.api.scan();
+  completeParts(h.requests[0], ['Selam!']);
+  assert.equal(h.api.state.lastError, '');
+  assert.equal(h.fixture.statuses[h.fixture.statuses.length - 1].error, '',
+    'the status no longer shows the stale error');
 });

@@ -126,6 +126,10 @@
   var MAX_QUEUE = 20;
   var TIMEOUT_MS = 20000;
   var LOG_LIMIT = 200;
+  // Synchronous transport throws are retried on a delayed timer, never in a
+  // tight loop. Beyond the cap the dequeued item is dropped, not restored.
+  var MAX_TRANSPORT_RETRIES = 2;
+  var TRANSPORT_RETRY_DELAY_MS = 250;
   // Activation context: at most 12 messages TOTAL across both directions.
   var MAX_SEED_MESSAGES = 12;
   var MAX_SEED_TEXT_CHARS = 1000;
@@ -388,6 +392,10 @@
     // One bounded seed attempt per activation. A failure is reported once and
     // never retried by a later scan, message or generation.
     contextStatus: '',
+    // Opaque ids already seeded in THIS page load. /session/seed REPLACES the
+    // companion history, so a later Enable of the same chat must never replay
+    // the rendered tail over the replies learned since the first seed.
+    seededConversations: new Set(),
     seedPending: false,
     seedToken: 0,
     seedRequest: null,
@@ -412,6 +420,7 @@
     gapSeen: new Set(),
     queue: [],
     queueOverflow: false,
+    transportFailures: 0, // consecutive synchronous /reply transport throws
     epoch: 0, // generation/send cancellation only (never reused by batch windows)
     pending: null,
     sendWaitDeadline: 0,
@@ -1305,6 +1314,7 @@
       ? state.logEntries.join('\n')
       : 'No events yet.';
     els.logBody.style.whiteSpace = 'pre-line';
+    renderLogScroll();
   }
 
   function clearLog() {
@@ -1313,10 +1323,23 @@
     logEvent('log-cleared');
   }
 
+  function closeLogPanel() {
+    if (!els.logPanel || !state.logOpen) return;
+    els.logPanel.style.display = 'none';
+    state.logOpen = false;
+    if (els.logButton && els.logButton.focus) els.logButton.focus();
+  }
   function toggleLogPanel() {
-    state.logOpen = !state.logOpen;
-    els.logPanel.style.display = state.logOpen ? 'flex' : 'none';
-    if (state.logOpen && els.logClearButton && els.logClearButton.focus) els.logClearButton.focus();
+    if (state.logOpen) { closeLogPanel(); return; }
+    state.logOpen = true;
+    els.logPanel.style.display = 'flex';
+    if (els.logClearButton && els.logClearButton.focus) els.logClearButton.focus();
+  }
+  function renderLogScroll() {
+    if (!els.logPanel) return;
+    // The panel is the overflow:auto scroll container (max-height:220px); pin
+    // it to the bottom so the newest bounded-log entry is always visible.
+    els.logPanel.scrollTop = els.logPanel.scrollHeight;
   }
 
   function render() {
@@ -1561,9 +1584,14 @@
 
   function cancelPending(reason) {
     state.epoch += 1;
-    discardBatch();
-    removeTestRow(state.testRowId ? 'Test message cancelled' : '');
+    // Capture what was actually in flight BEFORE clearing it. Navigation,
+    // pointer and observer no-ops must not evict real events from the bounded
+    // 200-entry log just because they called the shared cancel path.
+    var hadBatch = discardBatch();
+    var hadTestRow = removeTestRow(state.testRowId ? 'Test message cancelled' : '');
     var pending = state.pending;
+    var hadQueue = state.queue.length > 0;
+    var hadWork = !!(hadBatch || hadTestRow || pending || hadQueue);
     // Clear only the exact draft we inserted, even if cancellation came from
     // an external epoch/recipient/typing change while a part was pending.
     if (pending && pending.draftEditable && typeof pending.ownDraft === 'string') {
@@ -1577,9 +1605,11 @@
       try { pending.request.abort(); } catch (e) { /* already finished */ }
     }
     state.lastCancelReason = reason || '';
-    // Dynamic reasons may carry header/sidebar titles. Log only the stable code
-    // before the first colon so contact identity never reaches the panel.
-    logEvent('cancelled', String(reason || '').split(':')[0].trim());
+    if (hadWork) {
+      // Dynamic reasons may carry header/sidebar titles. Log only the stable
+      // code before the first colon so identity never reaches the panel.
+      logEvent('cancelled', String(reason || '').split(':')[0].trim());
+    }
     render();
   }
 
@@ -1658,7 +1688,13 @@
     var cid = state.conversationId;
     var secret = readSecret();
     if (!validConversationId(cid) || !secret) return; // no attempt, no retry
+    // One seed per conversation per page load. A Disable/Enable cycle keeps
+    // the marker so re-seeding cannot wipe recent /reply history.
+    if (state.seededConversations.has(cid)) return;
     var messages = seedMessages();
+    // An empty seed REPLACES history with nothing; never post it.
+    if (!messages.length) return;
+    state.seededConversations.add(cid);
     var token = ++state.seedToken;
     var settled = false;
     var request = null;
@@ -2363,9 +2399,13 @@
       if (token !== state.epoch || (state.pending && state.pending.token !== token)) return;
       if (api.dom.getElementText(editable).trim() === '' && !api.dom.getFooterSendControl()) return;
       if (Date.now() >= deadline) {
-        clearOwnDraft(editable, reply);
+        var cleared = clearOwnDraft(editable, reply);
         state.lastError = 'send-not-confirmed';
         render();
+        // finishPending() already ran and its pump was blocked by this draft.
+        // Once our exact draft is gone, give the queued message its turn. The
+        // guard in pumpQueue() makes a nested cleanup re-pump a no-op.
+        if (cleared) pumpQueue();
         return;
       }
       timer = setTimeout(attempt, SEND_CONFIRM_TICK_MS);
@@ -2630,23 +2670,35 @@
       return;
     }
 
+    // The transport worked and the companion answered: clear any stale error
+    // and the consecutive-failure count before the parts are handed to sendParts.
+    state.transportFailures = 0;
+    state.lastError = '';
     logEvent('reply-ok', Array.isArray(parsed && parsed.parts) ? String(parsed.parts.length) + ' part(s)' : '1 part');
+    render();
     sendParts(token, parsed && parsed.parts, reply);
   }
 
+  var pumpingQueue = false; // re-entrancy guard for re-pumps from cleanup paths
   function pumpQueue() {
-    // The single seed attempt from this Enable owns the first generation. On
-    // failure finish() clears this gate instead of retrying forever.
-    if (state.seedPending) return;
-    if (state.pending || state.paused || !state.queue.length) return;
-    if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
-    var item = state.queue.shift();
-    if (item && !Array.isArray(item) && Array.isArray(item.texts)) {
-      startGeneration(item.texts, item.conversationId, item.testOnly === true);
-    } else if (item && !Array.isArray(item) && item.testOnly === true) {
-      startGeneration(item.text, item.conversationId, true);
-    } else {
-      startGeneration(item);
+    if (pumpingQueue) return;
+    pumpingQueue = true;
+    try {
+      // The single seed attempt from this Enable owns the first generation. On
+      // failure finish() clears this gate instead of retrying forever.
+      if (state.seedPending) return;
+      if (state.pending || state.paused || !state.queue.length) return;
+      if (inferenceBlockReason()) { state.lastBlocked = inferenceBlockReason(); render(); return; }
+      var item = state.queue.shift();
+      if (item && !Array.isArray(item) && Array.isArray(item.texts)) {
+        startGeneration(item.texts, item.conversationId, item.testOnly === true);
+      } else if (item && !Array.isArray(item) && item.testOnly === true) {
+        startGeneration(item.text, item.conversationId, true);
+      } else {
+        startGeneration(item);
+      }
+    } finally {
+      pumpingQueue = false;
     }
   }
 
@@ -2747,14 +2799,20 @@
         onabort: function () {}
       });
     } catch (e) {
+      state.transportFailures = (state.transportFailures || 0) + 1;
       state.lastError = 'companion-unavailable';
-      // The item was already dequeued by pumpQueue: put it back, but do not
-      // retry in a tight loop. Keep the self-test marker on re-queue so a
-      // retried synthetic message can never be persisted as a real turn.
-      state.queue.unshift(testOnly === true
-        ? { text: message, conversationId: conversationId, testOnly: true }
-        : message);
       state.epoch += 1; // this generation never started
+      if (state.transportFailures <= MAX_TRANSPORT_RETRIES) {
+        // The item was already dequeued by pumpQueue: put it back, but re-pump
+        // only on a delayed timer. Keep the self-test marker on re-queue so a
+        // retried synthetic message can never be persisted as a real turn.
+        state.queue.unshift(testOnly === true
+          ? { text: message, conversationId: conversationId, testOnly: true }
+          : message);
+        setTimeout(function () { pumpQueue(); }, TRANSPORT_RETRY_DELAY_MS);
+      }
+      // Past the cap the dequeued item is intentionally dropped; there is no
+      // synchronous retry and no endless self-healing timer chain.
       render();
       return;
     }
@@ -3101,9 +3159,18 @@
       event.preventDefault();
       if (els.enableButton && els.enableButton.focus) els.enableButton.focus();
     } else if ((event.key === 'e' || event.key === 'E') && inPanel(target)) {
+      // Same modifier discipline as F8/F9: a shortcut with a modifier belongs
+      // to the browser, and a focused control consumes plain E itself.
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      var eTag = String((target && (target.tag || target.tagName)) || '').toUpperCase();
+      if (eTag === 'BUTTON' || eTag === 'SELECT' || eTag === 'INPUT' || eTag === 'TEXTAREA') return;
       event.preventDefault();
       enable();
     } else if (event.key === 'Escape' && inPanel(target)) {
+      if (els.logPanel && els.logPanel.contains && els.logPanel.contains(target)) {
+        closeLogPanel();
+        return; // keep focus on the Log disclosure, do not blur it
+      }
       if (els.subPanel && els.subPanel.contains && els.subPanel.contains(target)) closeSubPanel();
       if (els.settingsPanel && els.settingsPanel.contains && els.settingsPanel.contains(target)) closeSettingsPanel();
       if (target.blur) target.blur();
@@ -3119,6 +3186,7 @@
     models: toggleSubPanel,
     closeModels: closeSubPanel,
     log: toggleLogPanel,
+    closeLog: closeLogPanel,
     clearLog: clearLog,
     settings: toggleSettingsPanel,
     minimize: minimizePanel,
@@ -3555,6 +3623,7 @@
     setClass(logPanel, 'waar-log');
     logPanel.style.display = 'none';
     els.logClearButton = addTrustedButton(logPanel, 'Clear log', clearLog, 'waar-pill waar-subclose');
+    els.logCloseButton = addTrustedButton(logPanel, 'Close', closeLogPanel, 'waar-pill waar-subclose');
     els.logBody = document.createElement('div');
     els.logBody.setAttribute('data-waar-ui', '');
     setClass(els.logBody, 'waar-log-body');

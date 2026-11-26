@@ -534,7 +534,9 @@ function personaForInstructions(personality) {
 const TURKISH_PERSONA_RE = /Türk|Türkçe|çğıöşü|napıyon|bilmiyom|yazışma|günlük/i;
 
 export function buildInstructions(availabilityNote, personality, splitCount) {
-  const note = String(availabilityNote ?? '').trim().replace(/[<>]/g, '');
+  // The note is untrusted too: strip angle brackets and neutralize the literal
+  // split marker so it cannot inject extra parts into a single-part reply.
+  const note = String(availabilityNote ?? '').trim().replace(/[<>]/g, '').split(SPLIT_MARKER).join('[split]');
   const persona = personaForInstructions(personality);
   const rules = [];
   if (persona) {
@@ -763,7 +765,9 @@ export function validateSeedBody(value) {
     const itemKeys = Object.keys(item);
     if (itemKeys.length !== 2 || itemKeys.some((key) => !SEED_MESSAGE_KEYS.has(key))) return { ok: false };
     if (item.role !== 'user' && item.role !== 'assistant') return { ok: false };
-    if (typeof item.text !== 'string' || !item.text.trim()) return { ok: false };
+    // Control-character-only text survives .trim() but neutralizes to an empty
+    // history turn; reject it on the neutralized form, not the raw string.
+    if (typeof item.text !== 'string' || !neutralizeSeedText(item.text).trim()) return { ok: false };
     const size = charCount(item.text);
     if (size > SEED_LIMITS.maxMessageChars) return { ok: false };
     total += size;
@@ -1383,6 +1387,11 @@ export function createCompanion(options = {}) {
     appName = APP_NAME,
   } = options;
 
+  // Diagnostics are FIXED, content-free codes only: never message/reply/note/
+  // persona text, ids, secrets, tokens or upstream errors. A throwing injected
+  // logger must never change request behaviour, so it is swallowed here.
+  const emitLog = (code) => { try { log(code); } catch { /* diagnostics only */ } };
+
   // Resolve the pairing secret once, then keep the same value for the lifetime
   // of this instance. Storage is async, so callers await `ready` before serving
   // or reading `pairingSecret`; an injected secret is available synchronously.
@@ -1807,6 +1816,7 @@ export function createCompanion(options = {}) {
       if (!seedValidated.ok) {
         return fail(seedValidated.code === 'invalid_conversation_id' ? 'invalid_conversation_id' : 'malformed_request', 400);
       }
+      emitLog('companion.seed.accepted');
       if (isDisconnected()) return;
       try {
         await replaceSeededHistory(
@@ -1846,6 +1856,7 @@ export function createCompanion(options = {}) {
     if (!validated.ok) {
       return fail(validated.code === 'invalid_conversation_id' ? 'invalid_conversation_id' : 'malformed_request', 400);
     }
+    emitLog('companion.reply.accepted');
 
     if (isDisconnected()) return;
     let release;
@@ -1893,6 +1904,7 @@ export function createCompanion(options = {}) {
           } catch { /* best-effort: the reply is still delivered */ }
         }
         send(200, { reply, parts });
+        emitLog('companion.reply.completed');
       }
     } catch (err) {
       const code = err instanceof CompanionError ? err.code : 'internal';
